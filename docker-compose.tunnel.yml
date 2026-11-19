@@ -1,0 +1,14 @@
+# Optional overlay: attach the container to the Docker network of an existing cloudflared
+# (or other reverse-proxy) container, so the proxy can reach it as http://self-artifact:8080.
+#   docker compose -f docker-compose.yml -f docker-compose.tunnel.yml up -d --build
+# or set COMPOSE_FILE=docker-compose.yml:docker-compose.tunnel.yml in .env.
+services:
+  self-artifact:
+    networks:
+      - default
+      - tunnel
+
+networks:
+  tunnel:
+    external: true
+    name: ${TUNNEL_NETWORK:-cloudflared}

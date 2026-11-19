@@ -1,0 +1,526 @@
+// CLI subcommands. Each takes (argv, env) and returns an exit code (undefined = keep running).
+
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import { parseArgs, intFlag, expectPositionals, UsageError, HelpRequest } from './args.js';
+import { loadSettings, normalizeServerUrl, saveLogin, forgetToken, configDir, CONFIG_FILE, readJsonObject, plainHttpWarning } from './config.js';
+import { createClient, ApiError } from './client.js';
+import { loadContext } from './context.js';
+import { publishArtifact, parseFileSpec } from './publish.js';
+import { pickVersion, pickFile, downloadVersion } from './download.js';
+import { parseArtifactRef, isTextType, formatBytes, formatDate, plural, isDbName, isValidToken, TOKEN_RULE, viewerUrl } from './refs.js';
+import { readStdin, promptLine, promptHidden, confirm, openInBrowser } from './io.js';
+import { protectedPathReason } from './guard.js';
+import { safeLine, safeBlock, safeJson } from './text.js';
+
+// Human-readable output is escaped (server-provided strings may carry terminal control
+// sequences); JSON output is plain JSON with risky characters as \uXXXX escapes.
+const out = (s = '') => process.stdout.write(`${safeLine(s)}\n`);
+const note = (s) => process.stderr.write(`${safeLine(s)}\n`);
+const printJson = (v) => process.stdout.write(`${safeJson(v, 2)}\n`);
+
+function writeStdout(bytes) {
+  return new Promise((resolve, reject) => {
+    process.stdout.write(bytes, (err) => (err ? reject(err) : resolve()));
+  });
+}
+
+function parse(command, argv, spec = {}) {
+  const res = parseArgs(argv, {
+    ...spec,
+    boolean: [...(spec.boolean || []), 'help'],
+    alias: { h: 'help', ...(spec.alias || {}) },
+  });
+  if (res.flags.help) throw new HelpRequest(command);
+  return res;
+}
+
+function requireRef(value) {
+  const id = parseArtifactRef(value);
+  if (!id) throw new UsageError(`not an artifact id or URL: "${value}"`);
+  return id;
+}
+
+/** Give 404s from artifact endpoints a clear message. */
+async function withArtifact(id, fn) {
+  try {
+    return await fn();
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) {
+      throw new ApiError(`artifact ${id} not found`, { status: 404, code: 'not_found' });
+    }
+    throw err;
+  }
+}
+
+const titleOf = (a) => (a?.title ? `"${a.title}"` : a?.id || 'artifact');
+
+// ---------------------------------------------------------------- login / logout / status
+
+export async function login(argv, env) {
+  const usage = 'self-artifact login [--server URL] [--token TOKEN]';
+  const { flags, positionals } = parse('login', argv, { string: ['server', 'token'] });
+  expectPositionals(positionals, { max: 0, usage });
+
+  let saved = {};
+  try {
+    saved = readJsonObject(path.join(configDir(env), CONFIG_FILE)) || {};
+  } catch { /* a broken config file is simply replaced */ }
+
+  let serverInput;
+  let serverFrom = null;
+  if (flags.server !== undefined) {
+    serverInput = flags.server;
+  } else if (env.SELF_ARTIFACT_URL?.trim()) {
+    serverInput = env.SELF_ARTIFACT_URL;
+    serverFrom = 'SELF_ARTIFACT_URL';
+  } else if (typeof saved.server === 'string' && saved.server) {
+    serverInput = saved.server;
+    serverFrom = 'the saved login';
+  } else {
+    if (!process.stdin.isTTY) throw new UsageError(`missing --server URL — usage: ${usage}`);
+    serverInput = await promptLine('Server URL: ');
+  }
+  const server = normalizeServerUrl(serverInput);
+  const httpWarning = plainHttpWarning(server);
+  if (httpWarning) note(`self-artifact: warning: ${httpWarning}`);
+
+  let token = flags.token;
+  if (token === undefined) {
+    if (!process.stdin.isTTY) {
+      token = (await readStdin()).split(/\r?\n/).find((line) => line.trim()) ?? '';
+    } else {
+      token = await promptHidden(`Token for ${server}: `);
+    }
+  }
+  token = String(token).trim();
+  if (!token) throw new UsageError('no token given (use --token, pipe it on stdin, or type it at the prompt)');
+  if (!isValidToken(token)) throw new UsageError(`the token is not usable: ${TOKEN_RULE}`);
+
+  note(`Checking the token with ${server}${serverFrom ? ` (server from ${serverFrom})` : ''} …`);
+  const client = createClient({ server, token });
+  let res;
+  try {
+    res = await client.listArtifacts({ limit: 1 });
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 401) {
+      throw new Error(`${server} rejected the token (401 unauthorized) — nothing was saved`);
+    }
+    throw new Error(`could not verify the login with ${server}: ${err.message} — nothing was saved`);
+  }
+  if (!res || !Array.isArray(res.artifacts)) {
+    throw new Error(`${server} does not look like a self-artifact server — nothing was saved`);
+  }
+  const file = saveLogin(env, { server, token });
+  out(`Logged in to ${server} · ${plural(res.total ?? res.artifacts.length, 'artifact')}`);
+  out(`Saved to ${file}`);
+  return 0;
+}
+
+export async function logout(argv, env) {
+  const { positionals } = parse('logout', argv);
+  expectPositionals(positionals, { max: 0, usage: 'self-artifact logout' });
+  const removed = forgetToken(env);
+  out(removed ? `Logged out: removed the saved token from ${path.join(configDir(env), CONFIG_FILE)}` : 'No saved token.');
+  if (env.SELF_ARTIFACT_TOKEN) note('note: SELF_ARTIFACT_TOKEN is still set in the environment');
+  return 0;
+}
+
+export async function status(argv, env) {
+  const { positionals } = parse('status', argv);
+  expectPositionals(positionals, { max: 0, usage: 'self-artifact status' });
+  const s = loadSettings(env);
+  out(`Config  ${s.dir}`);
+  out(`Server  ${s.server ? `${s.server} (${s.serverSource === 'env' ? 'from SELF_ARTIFACT_URL' : 'from config.json'})` : 'not set'}`);
+  let tokenLine = 'not set';
+  if (s.token) {
+    tokenLine = s.tokenSource === 'env' ? 'from SELF_ARTIFACT_TOKEN' : 'from config.json';
+    if (s.token.length >= 16) tokenLine += ` (ends in …${s.token.slice(-4)})`;
+  } else if (s.tokenNote) {
+    tokenLine = `not used: ${s.tokenNote}`;
+  }
+  out(`Token   ${tokenLine}`);
+  if (!s.server || !s.token) {
+    out('Auth    not logged in — run `self-artifact login`');
+    return 1;
+  }
+  try {
+    const res = await createClient({ server: s.server, token: s.token }).listArtifacts({ limit: 1 });
+    out(`Auth    ok · ${plural(res?.total ?? 0, 'artifact')}`);
+    return 0;
+  } catch (err) {
+    out(`Auth    failed: ${err.message}${err.status === 401 ? ' — run `self-artifact login`' : ''}`);
+    return 1;
+  }
+}
+
+// ---------------------------------------------------------------- publish
+
+export async function publish(argv, env) {
+  const usage = 'self-artifact publish <file.html|dir> [options]';
+  const { flags, positionals } = parse('publish', argv, {
+    string: ['title', 'description', 'icon', 'label', 'entry', 'id', 'base-version'],
+    multiple: ['file'],
+    boolean: ['private', 'link', 'new', 'db', 'json'],
+  });
+  expectPositionals(positionals, { min: 1, max: 1, usage });
+  if (flags.private && flags.link) throw new UsageError('--private and --link cannot be combined');
+  if (flags.new && flags.id !== undefined) throw new UsageError('--new and --id cannot be combined');
+  const id = flags.id !== undefined ? requireRef(flags.id) : undefined;
+  const baseVersion = intFlag(flags, 'base-version', { min: 1 });
+  const files = (flags.file || []).map(parseFileSpec);
+
+  const ctx = loadContext({ env });
+  const res = await publishArtifact(ctx, {
+    source: positionals[0],
+    files,
+    entry: flags.entry,
+    title: flags.title,
+    description: flags.description,
+    icon: flags.icon,
+    label: flags.label,
+    visibility: flags.link ? 'link' : flags.private ? 'private' : undefined,
+    id,
+    new: Boolean(flags.new),
+    db: Boolean(flags.db),
+    baseVersion,
+    cwd: process.cwd(),
+  });
+  for (const w of res.warnings) note(`self-artifact: warning: ${w}`);
+  if (flags.json) {
+    printJson(res.result);
+    return 0;
+  }
+  if (res.action === 'created') out(`Created new artifact ${titleOf(res)}`);
+  else if (res.action === 'recreated') out(`Artifact ${res.previousId} no longer exists — created new artifact ${titleOf(res)}`);
+  else out(`Updated ${titleOf(res)}`);
+  out(`Published v${res.version} · ${res.visibility} · ${res.url}`);
+  return 0;
+}
+
+// ---------------------------------------------------------------- list / info / read
+
+export async function list(argv, env) {
+  const { flags, positionals } = parse('list', argv, {
+    string: ['query', 'limit'], boolean: ['json'], alias: { q: 'query' },
+  });
+  expectPositionals(positionals, { max: 0, usage: 'self-artifact list [-q TEXT] [--limit N] [--json]' });
+  const limit = intFlag(flags, 'limit', { min: 1, max: 500 });
+  const { client } = loadContext({ env });
+  const res = await client.listArtifacts({ q: flags.query, limit });
+  if (flags.json) {
+    printJson(res);
+    return 0;
+  }
+  const items = Array.isArray(res?.artifacts) ? res.artifacts : [];
+  if (!items.length) {
+    out(flags.query ? `No artifacts match "${flags.query}".` : 'No artifacts yet — publish one with `self-artifact publish page.html`.');
+    return 0;
+  }
+  const clip = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+  const rows = items.map((a) => [
+    clip(a.title || 'Untitled', 40), a.visibility || '', `v${a.latest ?? '?'}`, formatDate(a.updatedAt), a.url || a.id,
+  ]);
+  const header = ['TITLE', 'VISIBILITY', 'VER', 'UPDATED', 'URL'];
+  const widths = header.map((h, i) => Math.max(h.length, ...rows.map((r) => r[i].length)));
+  const line = (r) => r.map((c, i) => (i === r.length - 1 ? c : c.padEnd(widths[i]))).join('  ');
+  out(line(header));
+  for (const r of rows) out(line(r));
+  if ((res.total ?? items.length) > items.length) out(`(${items.length} of ${res.total} shown — use --limit for more)`);
+  return 0;
+}
+
+export async function info(argv, env) {
+  const { flags, positionals } = parse('info', argv, { boolean: ['json'] });
+  expectPositionals(positionals, { min: 1, max: 1, usage: 'self-artifact info <id|url> [--json]' });
+  const id = requireRef(positionals[0]);
+  const { client } = loadContext({ env });
+  const a = await withArtifact(id, () => client.getArtifact(id));
+  if (flags.json) {
+    printJson(a);
+    return 0;
+  }
+  const versions = Array.isArray(a.versions) ? a.versions : [];
+  out(a.title || 'Untitled');
+  const rows = [
+    ['URL', a.url],
+    ['ID', a.id],
+    ['Visibility', a.visibility === 'link' ? 'link (anyone with the URL can view)' : `${a.visibility || 'private'} (only you)`],
+    ['Database', a.capabilities?.db ? 'on' : 'off'],
+    ['Icon', a.icon],
+    ['Description', a.description],
+    ['Created', formatDate(a.createdAt)],
+    ['Updated', formatDate(a.updatedAt)],
+    ['Versions', `${a.versionCount ?? versions.length} (latest v${a.latest})`],
+  ].filter(([, v]) => v !== undefined && v !== null && v !== '');
+  for (const [k, v] of rows) out(`  ${k.padEnd(12)} ${v}`);
+  if (versions.length) {
+    out('');
+    for (const v of [...versions].reverse()) {
+      const files = Array.isArray(v.files) ? v.files.length : 0;
+      out(`  v${String(v.version).padEnd(4)} ${formatDate(v.createdAt)}  ${formatBytes(v.size).padStart(9)}  ${v.label ? `${plural(files, 'file').padEnd(9)}  ${v.label}` : plural(files, 'file')}`);
+    }
+    const latest = versions.find((v) => v.version === a.latest) || versions.at(-1);
+    if (Array.isArray(latest?.files) && latest.files.length) {
+      out('');
+      out(`Files in v${latest.version} (entry ${latest.entry}):`);
+      const w = Math.max(...latest.files.map((f) => f.path.length));
+      for (const f of latest.files) out(`  ${f.path.padEnd(w)}  ${formatBytes(f.size).padStart(9)}  ${f.type || ''}`);
+    }
+  }
+  return 0;
+}
+
+export async function read(argv, env) {
+  const usage = 'self-artifact read <id|url> [--version N] [--path P] [--out DIR [--force]]';
+  const { flags, positionals } = parse('read', argv, { string: ['version', 'path', 'out'], boolean: ['force'] });
+  expectPositionals(positionals, { min: 1, max: 1, usage });
+  const id = requireRef(positionals[0]);
+  const version = intFlag(flags, 'version', { min: 1 });
+  if (flags.force && flags.out === undefined) throw new UsageError('--force only applies together with --out');
+  const { client, settings } = loadContext({ env });
+  if (flags.out !== undefined) {
+    const reason = await protectedPathReason(flags.out, { configDir: settings.dir });
+    if (reason) throw new Error(`refusing to download into ${path.resolve(flags.out)}: ${reason}`);
+  }
+  const detail = await withArtifact(id, () => client.getArtifact(id));
+
+  if (flags.out !== undefined) {
+    const res = await downloadVersion(client, detail, { version, path: flags.path, outDir: flags.out, overwrite: Boolean(flags.force) });
+    for (const f of res.files) out(`  ${f.path}  ${formatBytes(f.size)}`);
+    out(`Saved ${plural(res.files.length, 'file')} of v${res.version} to ${res.outDir}`);
+    return 0;
+  }
+  const v = pickVersion(detail, version);
+  const file = pickFile(detail, v, flags.path);
+  if (process.stdout.isTTY && file.type && !isTextType(file.type)) {
+    throw new Error(`"${file.path}" is a binary file (${file.type}) — use --out DIR or redirect stdout`);
+  }
+  const bytes = await client.downloadFile(id, file.path, { version: v.version });
+  // Raw bytes when redirected; on a terminal, control sequences in the file are escaped.
+  await writeStdout(process.stdout.isTTY ? safeBlock(bytes.toString('utf8')) : bytes);
+  return 0;
+}
+
+// ---------------------------------------------------------------- share / edit / delete / open
+
+export async function share(argv, env) {
+  const { flags, positionals } = parse('share', argv, { boolean: ['private', 'json'] });
+  expectPositionals(positionals, { min: 1, max: 1, usage: 'self-artifact share <id|url> [--private]' });
+  const id = requireRef(positionals[0]);
+  const { client } = loadContext({ env });
+  const visibility = flags.private ? 'private' : 'link';
+  const a = await withArtifact(id, () => client.patchArtifact(id, { visibility }));
+  if (flags.json) {
+    printJson(a);
+    return 0;
+  }
+  if (visibility === 'link') out(`Shared ${titleOf(a)} — anyone with the link can view it:`);
+  else out(`${titleOf(a)} is private — only you can view it (earlier share links stop working):`);
+  out(a.url);
+  return 0;
+}
+
+export async function edit(argv, env) {
+  const usage = 'self-artifact edit <id|url> [--title T] [--description D] [--icon I] [--db | --no-db]';
+  const { flags, positionals } = parse('edit', argv, {
+    string: ['title', 'description', 'icon'], boolean: ['db', 'json'], negatable: ['db'],
+  });
+  expectPositionals(positionals, { min: 1, max: 1, usage });
+  const id = requireRef(positionals[0]);
+  const fields = {};
+  for (const key of ['title', 'description', 'icon']) if (flags[key] !== undefined) fields[key] = flags[key];
+  if (flags.db !== undefined) fields.capabilities = { db: flags.db };
+  if (!Object.keys(fields).length) throw new UsageError('nothing to change — pass --title, --description, --icon, --db or --no-db');
+  const { client } = loadContext({ env });
+  const a = await withArtifact(id, () => client.patchArtifact(id, fields));
+  if (flags.json) {
+    printJson(a);
+    return 0;
+  }
+  out(`Updated ${titleOf(a)} · ${a.url}`);
+  if (flags.db !== undefined) out(`Page database ${a.capabilities?.db ? 'enabled' : 'disabled'}`);
+  return 0;
+}
+
+export async function remove(argv, env) {
+  const { flags, positionals } = parse('delete', argv, { boolean: ['yes'], alias: { y: 'yes' } });
+  expectPositionals(positionals, { min: 1, max: 1, usage: 'self-artifact delete <id|url> [--yes]' });
+  const id = requireRef(positionals[0]);
+  if (!flags.yes && !process.stdin.isTTY) {
+    throw new Error('refusing to delete without confirmation — pass --yes (stdin is not a terminal)');
+  }
+  const { client, server, memory } = loadContext({ env });
+  let label = id;
+  if (!flags.yes) {
+    const a = await withArtifact(id, () => client.getArtifact(id));
+    const versions = a.versionCount ?? a.versions?.length ?? 0;
+    const ok = await confirm(`Delete ${titleOf(a)} (${id}, ${plural(versions, 'version')}) and its data? This cannot be undone. [y/N] `);
+    if (!ok) {
+      note('Cancelled; nothing was deleted.');
+      return 1;
+    }
+    label = `${titleOf(a)} (${id})`;
+  }
+  await withArtifact(id, () => client.deleteArtifact(id));
+  try {
+    memory.forgetId(server, id);
+  } catch { /* the memory is only an optimisation */ }
+  out(`Deleted ${label}`);
+  return 0;
+}
+
+export async function open(argv, env) {
+  const { positionals } = parse('open', argv);
+  expectPositionals(positionals, { min: 1, max: 1, usage: 'self-artifact open <id|url>' });
+  const id = requireRef(positionals[0]);
+  const { client, server } = loadContext({ env });
+  const a = await withArtifact(id, () => client.getArtifact(id));
+  // Only ever open "<http(s) origin>/a/<id>", rebuilt from validated parts: the server's
+  // value is not trusted (other schemes, shell metacharacters …).
+  const url = viewerUrl(a.url || `${server}/a/${id}`, id);
+  if (!url) throw new Error(`the server returned an unusable URL for artifact ${id}; not opening it`);
+  out(url);
+  openInBrowser(url);
+  return 0;
+}
+
+// ---------------------------------------------------------------- db
+
+async function readDataArg(arg) {
+  let text;
+  let source = null;
+  if (arg === '-') {
+    text = await readStdin();
+    source = 'stdin';
+  } else if (arg.startsWith('@')) {
+    source = arg.slice(1);
+    try {
+      text = await fsp.readFile(path.resolve(source), 'utf8');
+    } catch (err) {
+      throw new Error(`cannot read ${source}: ${err.code === 'ENOENT' ? 'no such file' : err.message}`);
+    }
+  } else {
+    text = arg;
+  }
+  try {
+    return JSON.parse(text);
+  } catch (err) {
+    if (source) throw new Error(`invalid JSON in ${source}: ${err.message}`);
+    throw new UsageError(`invalid JSON data: ${err.message} (quote it for the shell, e.g. '{"done":true}')`);
+  }
+}
+
+export async function db(argv, env) {
+  const usage = 'self-artifact db <id|url> <collections|list|get|set|update|add|delete> …';
+  const { flags, positionals } = parse('db', argv, { string: ['limit', 'offset', 'where'], boolean: ['json'] });
+  if (positionals.length < 2) {
+    throw new UsageError(`missing ${positionals.length ? 'action' : 'artifact id or URL'} — usage: ${usage}`);
+  }
+  const [ref, action, ...rest] = positionals;
+  const id = requireRef(ref);
+  const actions = ['collections', 'list', 'get', 'set', 'update', 'add', 'delete'];
+  if (!actions.includes(action)) throw new UsageError(`unknown db action "${action}" (${actions.join(', ')})`);
+  const listOnly = ['limit', 'offset', 'where'].find((k) => flags[k] !== undefined);
+  if (listOnly && action !== 'list') throw new UsageError(`--${listOnly} only applies to "db list"`);
+  const args = (min, max, shape) => expectPositionals(rest, { min, max, usage: `self-artifact db <id|url> ${action}${shape ? ` ${shape}` : ''}` });
+  const name = (value, what) => {
+    if (!isDbName(value)) throw new UsageError(`invalid ${what} "${value}" (1-64 letters, digits, "_", "." or "-"; not "." or "..")`);
+    return value;
+  };
+
+  let col;
+  let docId;
+  if (action === 'collections') args(0, 0);
+  else if (action === 'list') args(1, 1, '<collection>');
+  else if (action === 'get') args(2, 2, '<collection> <docId>');
+  else if (action === 'set' || action === 'update') args(3, 3, '<collection> <docId> <json | @file | ->');
+  else if (action === 'add') args(2, 2, '<collection> <json | @file | ->');
+  else args(1, 2, '<collection> [docId]');
+  if (rest.length) col = name(rest[0], 'collection name');
+  if (['get', 'set', 'update'].includes(action) || (action === 'delete' && rest.length === 2)) docId = name(rest[1], 'doc id');
+
+  let where;
+  if (flags.where !== undefined) {
+    try {
+      where = JSON.parse(flags.where);
+    } catch (err) {
+      throw new UsageError(`--where must be a JSON object: ${err.message}`);
+    }
+    if (!where || typeof where !== 'object' || Array.isArray(where)) throw new UsageError('--where must be a JSON object, e.g. \'{"done":false}\'');
+  }
+  const limit = intFlag(flags, 'limit', { min: 1, max: 1000 });
+  const offset = intFlag(flags, 'offset', { min: 0 });
+  let data;
+  if (action === 'set' || action === 'update') data = await readDataArg(rest[2]);
+  if (action === 'add') data = await readDataArg(rest[1]);
+  if (action === 'update' && (!data || typeof data !== 'object' || Array.isArray(data))) {
+    throw new UsageError('update needs a JSON object with the fields to merge');
+  }
+
+  const { client } = loadContext({ env });
+  const call = async (fn) => {
+    try {
+      return await fn();
+    } catch (err) {
+      if (!(err instanceof ApiError) || err.status !== 404) throw err;
+      // Tell "no such artifact" apart from "no such doc".
+      await withArtifact(id, () => client.getArtifact(id));
+      if (docId !== undefined) throw new ApiError(`no document "${docId}" in collection "${col}"`, { status: 404, code: 'not_found' });
+      throw new ApiError(col !== undefined ? `no collection "${col}"` : err.message, { status: 404, code: 'not_found' });
+    }
+  };
+  switch (action) {
+    case 'collections': {
+      const res = await call(() => client.db.collections(id));
+      if (flags.json) printJson(res);
+      else if (!res?.collections?.length) out('No collections.');
+      else {
+        const w = Math.max(...res.collections.map((c) => c.name.length));
+        for (const c of res.collections) out(`${c.name.padEnd(w)}  ${plural(c.count, 'doc')}`);
+      }
+      return 0;
+    }
+    case 'list':
+      printJson(await call(() => client.db.list(id, col, { limit, offset, where })));
+      return 0;
+    case 'get':
+      printJson(await call(() => client.db.get(id, col, docId)));
+      return 0;
+    case 'set':
+      printJson(await call(() => client.db.set(id, col, docId, data)));
+      return 0;
+    case 'update':
+      printJson(await call(() => client.db.update(id, col, docId, data)));
+      return 0;
+    case 'add':
+      printJson(await call(() => client.db.add(id, col, data)));
+      return 0;
+    default: // delete
+      if (docId !== undefined) {
+        await call(() => client.db.delete(id, col, docId));
+        out(`Deleted ${col}/${docId}`);
+      } else {
+        await call(() => client.db.drop(id, col));
+        out(`Dropped collection ${col}`);
+      }
+      return 0;
+  }
+}
+
+// ---------------------------------------------------------------- mcp / serve
+
+export async function mcp(argv, env) {
+  const { positionals } = parse('mcp', argv);
+  expectPositionals(positionals, { max: 0, usage: 'self-artifact mcp' });
+  const { runMcpServer } = await import('../mcp/server.js');
+  return runMcpServer({ env });
+}
+
+export async function serve(argv) {
+  const { positionals } = parse('serve', argv);
+  expectPositionals(positionals, { max: 0, usage: 'self-artifact serve' });
+  const { main } = await import('../server/index.js');
+  await main();
+  return undefined; // the server keeps the process alive
+}

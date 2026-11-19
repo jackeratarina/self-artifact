@@ -1,0 +1,234 @@
+# self-artifact
+
+Self-hosted artifacts for Claude Code and anything else with a shell. You (or your agent)
+write an HTML page, publish it with one command or MCP tool call, and get back a **private
+URL on your own server**. Publishing the same file again updates the same URL as a new
+version. Share a page with anyone who has the link, or keep it owner-only. A page can also
+keep a small shared database.
+
+It follows the Claude artifact workflow but runs on your own server with your own domain,
+and it works from any agent.
+
+- **Publish**: one `.html` file, a file plus supporting assets, or a whole directory (`index.html` + assets).
+- **Versions**: every publish is a new immutable version. The URL always shows the latest, and the owner can browse history.
+- **Private by default**: the owner signs in with a token. Sharing is one click ("Anyone with the link") or one tool call.
+- **Sandboxed**: pages run in an opaque-origin sandbox and are served only from short-lived signed URLs. A page can't touch your session or the API.
+- **Agent-native**: a CLI, an MCP server (6 tools) and a Claude Code skill. Re-publishing the same path from either one updates the same artifact.
+- **Page database**: `<script src="_sa/runtime.js">` gives a page `window.artifact.db` for trackers, polls, shared checklists and similar.
+- **Boring to run**: no npm dependencies and no database server. Files plus JSON live under `data/`. The Docker image is plain `node:alpine` plus the source.
+
+```
+ you / Claude Code ──publish──▶ self-artifact ──▶ data/artifacts/<id>/{meta.json, blobs/<sha256>, db.json}
+                                     │
+ browser ──▶ /a/<id>   viewer: title bar, versions, share, rename, delete
+               └─ <iframe sandbox src="/c/<id>/<version>/<signed-token>/index.html">
+```
+
+## Run it (Docker)
+
+```bash
+git clone https://github.com/jackeratarina/self-artifact.git && cd self-artifact
+cp .env.example .env          # set ADMIN_TOKEN and PUBLIC_URL
+mkdir -p data                 # owned by you (uid 1000 = the image's node user)
+docker compose up -d --build
+curl -fsS http://127.0.0.1:8787/healthz   # → ok
+```
+
+Generate a token with
+`node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"`.
+The compose file binds to `127.0.0.1:8787` only, so put a reverse proxy or a tunnel in front.
+
+### Cloudflare Tunnel
+
+If `cloudflared` runs as a Docker container, attach self-artifact to its network:
+
+```bash
+# in .env
+COMPOSE_FILE=docker-compose.yml:docker-compose.tunnel.yml
+TUNNEL_NETWORK=<the cloudflared container's network>
+PUBLIC_URL=https://artifact.example.com
+TRUST_PROXY=1
+```
+
+Then, in Cloudflare Zero Trust → Networks → Tunnels → your tunnel → **Public hostname** → Add:
+subdomain `artifact`, your domain, service type **HTTP**, URL `self-artifact:8080`.
+If `cloudflared` runs on the host instead, use `http://127.0.0.1:8787` and skip the overlay.
+
+### Without Docker
+
+```bash
+ADMIN_TOKEN=... PUBLIC_URL=https://artifact.example.com DATA_DIR=./data node src/server/index.js
+```
+
+Node.js 22 or newer.
+
+## CLI
+
+```bash
+npm install -g github:jackeratarina/self-artifact   # or, from a clone: npm link
+self-artifact login --server https://artifact.example.com   # prompts for ADMIN_TOKEN
+self-artifact publish report.html                            # → Published v1 · private · https://…/a/<id>
+self-artifact publish report.html                            # same file again → v2 at the same URL
+```
+
+| command | what it does |
+|---|---|
+| `publish <file.html\|dir>` | publish or update (`--title --description --icon --label --link/--private --file pub=src --entry --id --new --db --json`) |
+| `list [-q text]` | your artifacts, newest first |
+| `info <url\|id>` | metadata and version history |
+| `read <url\|id> [--version N] [--path P] [--out DIR [--force]]` | print a file or download a version |
+| `share <url\|id> [--private]` | anyone with the link / owner only |
+| `edit <url\|id> --title … --description … --icon … --db/--no-db` | change metadata |
+| `delete <url\|id> [--yes]` | delete permanently |
+| `open <url\|id>` | open in the browser |
+| `db <url\|id> collections\|list\|get\|set\|update\|add\|delete …` | read and write a page's database |
+| `login`, `logout`, `status` | manage the saved server and token |
+| `mcp` | run the MCP server on stdio |
+| `serve` | run the server (same env vars as Docker) |
+
+The CLI reads its config from `~/.config/self-artifact/config.json` (mode 0600).
+`SELF_ARTIFACT_URL` and `SELF_ARTIFACT_TOKEN` override it. The saved token is only ever sent
+to the saved server, so pointing `SELF_ARTIFACT_URL` elsewhere also needs `SELF_ARTIFACT_TOKEN`.
+The CLI remembers which local path became which artifact in `published.json`, and that
+memory is how republishing hits the same URL.
+
+To make prompt-injected agents less dangerous, the CLI and MCP server refuse to publish
+files from hidden directories (any `.`-prefixed path segment, like `~/.ssh` or `.env`), from
+the CLI's config dir and from `/proc`, `/sys`, `/dev`, `/etc` and `/run`. `read --out` won't
+write dot-files and won't overwrite existing files without `--force`.
+
+## Claude Code
+
+```bash
+claude mcp add --scope user self-artifact -- self-artifact mcp
+mkdir -p ~/.claude/skills && cp -r skills/self-artifact ~/.claude/skills/
+```
+
+Then ask Claude for what you want, for example: *"make a dashboard of these numbers and
+publish it as a self-artifact"*. The MCP server provides these tools:
+
+- `publish_artifact`
+- `update_artifact` (share, unshare, rename)
+- `list_artifacts`
+- `read_artifact`
+- `delete_artifact`
+- `artifact_data`
+
+The skill teaches Claude the page contract, covering relative paths, sandbox limits, dark
+mode, phone widths and the database. Any other MCP client (Codex, Cursor and others) can
+run `self-artifact mcp` the same way.
+
+## The page contract
+
+Each artifact runs in an `<iframe sandbox>` without `allow-same-origin` and is also served
+with `Content-Security-Policy: sandbox`. That has a few consequences for the pages you
+publish:
+
+- Reference your own files with relative paths (`style.css`, not `/style.css`). The `_sa/`
+  prefix is reserved.
+- Cookies, `localStorage` and IndexedDB are unavailable (the origin is opaque), so wrap
+  them in `try/catch`. Use the page database for anything that must persist.
+- CDN scripts, `fetch()` to public APIs, forms, `alert`, downloads and `target="_blank"`
+  links all work. Navigating the top window does not.
+
+### Page database
+
+Publish with `--db` (or `db: true` in the MCP tool), then in the page:
+
+```html
+<script src="_sa/runtime.js"></script>
+<script type="module">
+  const db = window.artifact.db;
+  await db.add('votes', { choice: 'B' });
+  db.subscribe('votes', (docs) => render(docs));   // polls; fires when anything changes
+</script>
+```
+
+The API is `collections()`, `list(col, {limit, offset, where})`, `get(col, id)`,
+`set(col, id, data)`, `update(col, id, fields)`, `add(col, data)`, `delete(col, id)` and
+`subscribe(col, cb)`. `window.artifact.isOwner` tells you whether the viewer is the owner.
+Anyone who can open the page can read and write its database, so render stored values as
+text. Limits: 64 KB per document and 2 MB per artifact by default, plus per-client request rate
+limits (writes 10/s, reads 30/s; a `429` rejects with `err.retryAfter`, and `subscribe` backs off).
+
+## Security model
+
+- **One owner.** `ADMIN_TOKEN` is the API bearer token and the web login. An optional
+  `ADMIN_PASSWORD` (16+ chars) also works for the web login. Web sessions are HMAC-signed
+  cookies (`HttpOnly`, `SameSite=Lax`, `Secure` + HSTS over HTTPS, 30 days). Rotating the token
+  or password signs out every session. Cookie-authenticated writes need an `X-SA-CSRF` header,
+  and the API never sends CORS headers.
+- **Rate limits.** Failed logins and bad tokens are limited to 10 per 15 min per client IP
+  (IPv6 per /64), and failed logins to 100 per 15 min overall. Page-database requests have
+  per-client and per-artifact token buckets.
+- **Artifact content never runs with your origin's privileges.** It is served only under
+  `/c/<id>/<version>/<exp>.<kind>.<sig>/…`, and every response carries
+  `Content-Security-Policy: sandbox …` without `allow-same-origin`. A page, even opened in its own
+  tab, gets an opaque origin, so it can't read your cookies, storage or the app's DOM. The
+  browser may still attach the session cookie to requests the page makes, but those requests
+  can't pass the CSRF check or read API responses. The owner's file-download API forces
+  `attachment` + `octet-stream`.
+- **Content URLs are signed capabilities.** They are bound to the artifact, version and expiry
+  (24 h by default). A link viewer's URL dies as soon as the artifact goes private. The iframe and
+  "Open full page" URLs you get as the owner work as bearer links until they expire, so share the
+  `/a/<id>` link instead (`PATCH {revokeLinks: true}` invalidates all of them).
+- **Link sharing** relies on the unguessable artifact id (~124 random bits).
+- **App pages** use a strict CSP (`script-src 'self'`, `frame-ancestors 'none'`, and
+  similar) and make no third-party requests.
+- **Agent safety.** Database docs written by viewers are labelled as untrusted in MCP results.
+  The CLI and MCP refuse to publish hidden files, the CLI config and system paths, and refuse to
+  download dot-files.
+- **Defense in depth.** Set `CONTENT_URL` to a hostname on a different registrable domain
+  (e.g. `artifacts-content.net` rather than `content.example.com`) that points at the same
+  server. Artifact content is then served from another site entirely. Enable `TRUST_PROXY` only
+  when the port is reachable solely through your proxy.
+
+## Configuration
+
+| variable | default | |
+|---|---|---|
+| `ADMIN_TOKEN` | — | **required**, ≥ 24 chars |
+| `PUBLIC_URL` | `http://localhost:<PORT>` | base for share links |
+| `ADMIN_PASSWORD` | — | optional extra web-login secret (≥ 16 chars) |
+| `SESSION_SECRET` | derived from token | signing key for cookies and content URLs |
+| `HOST` / `PORT` | `127.0.0.1` / `8080` | the Docker image listens on `0.0.0.0:8080` |
+| `DATA_DIR` | `./data` | storage root (`/data` in Docker) |
+| `CONTENT_URL` | — | separate origin for artifact content |
+| `TRUST_PROXY` | `false` | trust `CF-Connecting-IP` / `X-Forwarded-*` |
+| `MAX_FILE_MB` / `MAX_PUBLISH_MB` / `MAX_FILES` | `25` / `64` / `500` | upload limits |
+| `CONTENT_TOKEN_TTL_HOURS` | `24` | lifetime of signed content URLs |
+| `DB_MAX_KB` | `2048` | page database size per artifact |
+
+## HTTP API
+
+Send `Authorization: Bearer <ADMIN_TOKEN>`. All bodies are JSON (file contents are base64).
+
+```bash
+# quickest possible publish: raw HTML body
+curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: text/html' \
+  --data-binary @page.html "https://artifact.example.com/api/artifacts?visibility=link"
+```
+
+| | |
+|---|---|
+| `GET /api/artifacts?q=` | list |
+| `POST /api/artifacts` | create `{title?, description?, icon?, visibility?, label?, entry?, capabilities?, files:[{path, content, encoding?, contentType?}]}` |
+| `PUT /api/artifacts/:id` | new version (`mode: merge\|replace`, `remove: [...]`, `baseVersion`) |
+| `GET / PATCH / DELETE /api/artifacts/:id` | details, metadata, delete |
+| `GET /api/artifacts/:id/files/<path>?version=N` | download a file |
+| `/api/artifacts/:id/db/<collection>/<doc>` | page database (GET, PUT, PATCH, POST, DELETE) |
+
+The full contract is in [docs/SPEC.md](docs/SPEC.md).
+
+## Data and backups
+
+Everything lives in `DATA_DIR`: `artifacts/<id>/meta.json`, content-addressed
+`blobs/<sha256>`, and `db.json`. To back up, copy the directory; it is safe to copy while
+the server runs. To move to a new server, copy `data/` and `.env`.
+
+## Development
+
+```bash
+npm test                     # node:test, no dependencies
+ADMIN_TOKEN=dev-token-dev-token-dev-token node src/server/index.js
+```

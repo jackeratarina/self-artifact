@@ -1,0 +1,10 @@
+.git
+.github
+.claude
+node_modules
+data
+test
+docs
+skills
+.env
+*.log

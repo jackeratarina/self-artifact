@@ -1,0 +1,408 @@
+# self-artifact — design spec (source of truth for all components)
+
+self-artifact is a self-hosted version of the "Claude artifact" workflow: an agent (or a
+person) writes an HTML page locally, publishes it with one command or tool call, and gets a
+private URL on the owner's own server. Re-publishing the same file updates the same URL
+(new version). Artifacts are private by default and can be shared with anyone who has the
+link. Pages can optionally keep a small shared database (the `db` capability).
+
+Single owner (one admin token). Zero runtime npm dependencies: Node.js >= 22 built-ins only
+(`node:http`, `node:fs`, `node:crypto`, `node:path`, `node:url`, `node:test`, global `fetch`).
+ES modules everywhere (`"type": "module"`). 2-space indent, semicolons, single quotes.
+
+## Repo layout and ownership
+
+```
+package.json                 (exists)
+bin/self-artifact.js         CLI entry. Subcommands incl. `serve` (starts server) and `mcp`.
+src/server/index.js          exports loadConfig, createApp, startServer, main
+src/server/*.js              config, store, auth, content, db, runtime, http helpers ...
+src/web/pages.js             server-side HTML render functions (signatures below)
+src/web/assets/*             static UI files served at /assets/<name>
+src/cli/*.js                 CLI implementation + API client (shared with MCP)
+src/mcp/server.js            MCP stdio server
+skills/self-artifact/SKILL.md  Claude Code skill
+test/*.test.js               node:test tests (`npm test` = `node --test test/*.test.js`)
+test/helpers/*               test helpers (never named *.test.js)
+docs/SPEC.md                 this file
+```
+
+## Configuration (environment variables, read by `loadConfig(env)`)
+
+| var | default | meaning |
+|---|---|---|
+| `ADMIN_TOKEN` | — (required, >= 24 chars) | owner secret: API bearer token, also accepted as web login secret |
+| `ADMIN_PASSWORD` | unset | optional alternative web-login secret, ≥ 16 chars (not valid as bearer token) |
+| `SESSION_SECRET` | derived from ADMIN_TOKEN | master key for session cookies and content tokens |
+| `PORT` | `8080` | listen port |
+| `HOST` | `127.0.0.1` (Docker image sets `0.0.0.0`) | listen address |
+| `DATA_DIR` | `./data` | storage root |
+| `PUBLIC_URL` | `http://localhost:<PORT>` | absolute base for links in API responses / share links (no trailing slash) |
+| `CONTENT_URL` | unset | optional separate origin for artifact content (iframe src). Unset → same origin, relative URLs |
+| `TRUST_PROXY` | `false` | `1`/`true`: trust `CF-Connecting-IP`, `X-Forwarded-For`, `X-Forwarded-Proto` |
+| `MAX_FILE_MB` | `25` | max decoded size of one uploaded file |
+| `MAX_PUBLISH_MB` | `64` | max total decoded bytes uploaded in one publish |
+| `MAX_FILES` | `500` | max files in one version |
+| `CONTENT_TOKEN_TTL_HOURS` | `24` | lifetime of content capability URLs |
+| `DB_MAX_KB` | `2048` | max serialized size of one artifact's database |
+
+Derived keys: `sessionKey = HMAC-SHA256(SESSION_SECRET || ADMIN_TOKEN, 'self-artifact:session:' + sha256hex(ADMIN_TOKEN + '\0' + (ADMIN_PASSWORD || '')))`
+(so rotating the token or password always signs out every session),
+`contentKey = HMAC-SHA256(SESSION_SECRET || ADMIN_TOKEN, 'self-artifact:content')`.
+`loadConfig` throws a clear Error if ADMIN_TOKEN is missing/short.
+
+## Identifiers and validation
+
+- Artifact id: 24 chars `[a-z0-9]`, cryptographically random (`/^[a-z0-9]{24}$/`).
+- Doc id (db): `/^[A-Za-z0-9_.-]{1,64}$/`; generated ids are 16 chars `[a-z0-9]`.
+- Collection name: `/^[A-Za-z0-9_.-]{1,64}$/`.
+- Published file path: 1..512 chars; no leading `/`; no `\`; no control chars (C0, DEL, C1) or
+  bidi overrides/isolates (U+202A–U+202E, U+2066–U+2069); split on `/` → no empty segment (so no
+  `//`, no trailing `/`), no segment starting with `.` (covers `.`, `..`, `.git`, `.env`); must not
+  be `_sa` or start with `_sa/` (reserved). Case-sensitive.
+- `title` ≤ 200 chars, `description` ≤ 1000, `icon` ≤ 40 (one short generic word, e.g. `chart`),
+  `label` ≤ 60. Control characters are cleaned (tab/CR/LF/VT/FF → space; other C0, DEL, C1 and
+  bidi overrides/isolates removed), then strings are trimmed; empty → unset.
+- `visibility`: `"private"` (owner only, default) or `"link"` (anyone with the URL).
+- `capabilities`: object; only key so far `db` (boolean, default false).
+
+## Storage (filesystem, JSON + content-addressed blobs)
+
+```
+DATA_DIR/artifacts/<id>/meta.json        metadata (below)
+DATA_DIR/artifacts/<id>/blobs/<sha256>   file contents (dedup within the artifact)
+DATA_DIR/artifacts/<id>/db.json          database (only if used)
+```
+
+meta.json:
+```json
+{
+  "id": "k3m9x0...", "title": "Sales dashboard", "description": "", "icon": "chart",
+  "visibility": "private", "capabilities": { "db": false },
+  "createdAt": "2026-11-19T03:00:00.000Z", "updatedAt": "2026-11-19T03:05:00.000Z",
+  "epoch": 1, "latest": 2,
+  "versions": [
+    { "version": 1, "createdAt": "…", "label": "Draft", "entry": "index.html", "size": 1234,
+      "files": [ { "path": "index.html", "sha256": "…hex…", "size": 1234,
+                   "type": "text/html; charset=utf-8" } ] }
+  ]
+}
+```
+- Writes are atomic (write temp file in same dir, then rename). Writes to one artifact are
+  serialized (per-artifact async mutex). All metas are loaded into memory at startup.
+- `epoch` increments whenever visibility changes from `link` to `private` or on `revokeLinks`;
+  it is part of every content-token signature, so old content URLs stop working.
+- Delete removes the whole artifact directory.
+
+## Auth
+
+- Owner = request with `Authorization: Bearer <ADMIN_TOKEN>` (timing-safe compare), or a valid
+  session cookie.
+- Session cookie `sa_session` = `v1.<expUnixSeconds>.<base64url(HMAC(sessionKey, "v1.<exp>"))>`;
+  30 days; `HttpOnly; SameSite=Lax; Path=/`; `Secure` when the request is HTTPS: socket TLS,
+  `X-Forwarded-Proto: https` with TRUST_PROXY, or a `Host` equal to the host of an https
+  `PUBLIC_URL`/`CONTENT_URL`. HTTPS responses also carry `Strict-Transport-Security: max-age=31536000`.
+- CSRF: cookie-authenticated requests with method POST/PUT/PATCH/DELETE to `/api/*` must carry
+  header `X-SA-CSRF: 1`, else `403 {"error":"csrf"}`. Bearer requests don't need it.
+  `/api/login` and `/api/logout` always require it.
+- Failed logins and failed bearer auth are rate limited per client IP (IPv6 per /64): 10 failures /
+  15 min → `429 {"error":"rate_limited"}` with `Retry-After`. `/api/login` also has a global budget
+  of 100 failures / 15 min across all clients (bearer auth unaffected). The login body is read
+  first, then check + compare + record happen synchronously (no race). Client IP =
+  `CF-Connecting-IP`, else first `X-Forwarded-For` (both only with TRUST_PROXY), else socket address.
+
+## Content capability URLs (how artifact pages are served)
+
+Artifact files are never served from an unguarded path. The viewer page embeds the artifact in
+a sandboxed iframe whose `src` is a capability URL:
+
+```
+<CONTENT_URL or ''>/c/<id>/<version>/<exp>.<k>.<sig>/<path>
+```
+- `exp` = unix seconds, `Math.ceil((nowSec + ttlSec) / 3600) * 3600` (stable within an hour).
+- `k` = `o` (issued to owner) or `v` (issued to a link viewer).
+- `sig` = first 32 chars of `base64url(HMAC-SHA256(contentKey, "<id>/<version>/<exp>/<k>/<epoch>"))`.
+- Valid iff sig matches (timing-safe), `exp > now`, artifact exists, version exists, epoch is
+  current. Invalid/expired → 403 small HTML page "This link has expired" with a link to `/a/<id>`.
+- Path: URL-decode each segment; empty path or trailing `/` → append `index.html`; exact match
+  against the version's file list; otherwise 404. Relative URLs inside a page (e.g. `style.css`)
+  resolve under the same capability prefix, so multi-file artifacts work. Path-absolute URLs
+  (`/style.css`) do not — artifacts must use relative paths.
+- Reserved: `_sa/runtime.js` (runtime script, always available for a valid token) and `_sa/db/...`
+  (database endpoints, only when `capabilities.db` is true, else `404 {"error":"db_disabled"}`).
+- Headers on every `/c/` response:
+  - `Content-Security-Policy: sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals allow-downloads`
+    (opaque origin even when opened top-level: no access to the app's cookies or API)
+  - `Access-Control-Allow-Origin: *` (sandboxed pages have origin `null`; module scripts,
+    fonts and fetch() of sibling files need CORS)
+  - `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`
+  - files: `Cache-Control: private, max-age=3600`, `ETag: "<sha256>"` (304 on If-None-Match),
+    `Accept-Ranges: bytes` with single-range `Range` support (206/416), HEAD supported.
+  - `OPTIONS /c/...` → 204 with `Access-Control-Allow-Methods: GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS`,
+    `Access-Control-Allow-Headers: content-type`, `Access-Control-Max-Age: 600`.
+
+Iframe attributes used by the viewer page:
+`sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals allow-downloads"`
+`allow="fullscreen; clipboard-write; autoplay; picture-in-picture"` — never `allow-same-origin`.
+
+## Runtime script `_sa/runtime.js` and the page database
+
+A page opts in with `<script src="_sa/runtime.js"></script>` (relative path). The server
+generates the script per request; it defines a frozen `window.artifact`:
+```js
+window.artifact = {
+  id, version, isOwner,          // isOwner from token kind k === 'o'
+  dbEnabled,                     // capabilities.db
+  db: {
+    collections(),                         // -> [{ name, count }]
+    list(collection, { limit, offset, where }), // -> { docs:[Doc], total, rev }
+    get(collection, docId),                // -> Doc | null
+    set(collection, docId, data),          // replace -> Doc
+    update(collection, docId, fields),     // shallow merge into object data (creates) -> Doc
+    add(collection, data),                 // random id -> Doc
+    delete(collection, docId),             // -> true
+    subscribe(collection, callback, { intervalMs = 3000, where, limit = 1000, onError }) // polls list; calls callback(docs) when rev changes; backs off on errors/429; returns unsubscribe()
+  }
+};
+// Doc = { id, data, createdAt, updatedAt, updatedBy }   updatedBy: 'owner' | 'viewer'
+```
+Base URL for requests = `new URL('db/', document.currentScript.src)`; requests use `fetch` with
+`Content-Type: application/json` (only when there is a body), no credentials. Errors reject with an
+`Error(message)` carrying `.status`, `.code` and, for 429, `.retryAfter` (seconds).
+
+Database storage `db.json`:
+`{ "rev": 12, "collections": { "<name>": { "<docId>": { "data": <any JSON>, "createdAt": "…", "updatedAt": "…", "updatedBy": "owner" } } } }`
+Limits: whole db ≤ DB_MAX_KB serialized; one doc's `data` ≤ 64 KB serialized and nested ≤ 100
+levels; write bodies ≤ 96 KB; ≤ 100 collections; ≤ 10000 docs per collection →
+`413 {"error":"too_large"}` / `400`. The in-memory db is authoritative; `db.json` is flushed at most
+every 500 ms per artifact and on shutdown (a `kill -9` can lose the last ~0.5 s of writes).
+Page requests (`/c/…/_sa/db`) are rate limited with token buckets → `429 {"error":"rate_limited"}`
++ `Retry-After` (exposed via `Access-Control-Expose-Headers`): writes 10/s (burst 30) per client and
+30/s (burst 60) per artifact; reads 30/s (burst 90) per client and 100/s (burst 200) per artifact.
+`rev` increments on every write. List order: `createdAt` ascending, then id. `where` = JSON
+object; a doc matches when every key strictly equals (`===` on primitives, JSON-equal on
+objects) the same top-level key of an object `data`.
+
+Database HTTP endpoints — identical sub-paths under two bases:
+- owner API: `/api/artifacts/<id>/db` (bearer/cookie auth; works even if capability disabled)
+- page: `/c/<id>/<version>/<cap>/_sa/db` (capability auth; requires `capabilities.db`)
+
+| method + sub-path | body | response |
+|---|---|---|
+| `GET /` | — | `{ collections: [{ name, count }], rev }` |
+| `GET /<col>?limit=100&offset=0&where=<urlencoded JSON>` | — | `{ docs: [Doc], total, rev }` (limit max 1000) |
+| `POST /<col>` | `{ data }` | `201 Doc` (generated id) |
+| `GET /<col>/<doc>` | — | `Doc` or `404 {"error":"not_found"}` |
+| `PUT /<col>/<doc>` | `{ data }` | `Doc` (create or replace) |
+| `PATCH /<col>/<doc>` | `{ data: { …fields } }` | `Doc` (shallow merge; creates; 400 if existing data isn't an object) |
+| `DELETE /<col>/<doc>` | — | `204` (404 if missing) |
+| `DELETE /<col>` | — | `204` (drops collection) |
+
+## HTTP routes
+
+### Pages (HTML)
+
+All page responses (not `/c/`) carry:
+`Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-src 'self' <CONTENT_URL origin if set>; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'`,
+`X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`,
+`Cache-Control: no-store`.
+
+| route | behavior |
+|---|---|
+| `GET /` | owner → gallery page; else 302 `/login?next=%2F` |
+| `GET /login?next=<path>` | login page; if already owner → 302 to next. `next` must be a local path (starts with `/`, not `//` or `/\`), else `/` |
+| `GET /a/<id>` (`?v=<n>` owner only) | viewer page. Owner: full data, `k=o`. Non-owner + `visibility=link`: latest version only, `k=v`. Non-owner otherwise (private or missing) → 302 `/login?next=/a/<id>`. Owner + missing artifact/version → 404 page. `/a/<id>/` → 301 to `/a/<id>` |
+| `GET /a/<id>/raw` (`?v=<n>` owner only) | same access rules; 302 to a fresh content URL of the entry file (full-page view without the shell) |
+| `GET /c/...` | content (above) |
+| `GET /assets/<name>` | static file from `src/web/assets/`; name must match `/^[a-z0-9][a-z0-9._-]*\.(css|js|svg|png|ico|woff2)$/`; `Cache-Control: public, max-age=86400` |
+| `GET /favicon.ico` | serves `src/web/assets/favicon.svg` as `image/svg+xml` |
+| `GET /healthz` | `200 ok` (text/plain), not logged |
+
+### Web render functions (`src/web/pages.js`)
+
+Each returns a complete HTML document string; all dynamic text HTML-escaped. Assets are
+referenced as `/assets/<name>?v=<assetVersion>`. No inline `<script>` code (CSP) — the only
+inline script element allowed is a JSON data block.
+
+```js
+renderLoginPage({ next, error, assetVersion })        // form → POST /api/login (login.js)
+renderGalleryPage({ assetVersion, publicUrl })          // gallery.js fetches /api/artifacts
+renderViewerPage({ assetVersion, data })                // see `data` below; viewer.js
+renderErrorPage({ status, title, message, assetVersion, showLogin }) // showLogin: link to /login
+```
+
+`renderViewerPage` embeds `data` as
+`<script type="application/json" id="sa-data">…</script>` with `<`, `>`, `&`, U+2028, U+2029
+escaped as `\u003c` `\u003e` `\u0026` `\u2028` `\u2029`. `data`:
+```json
+{
+  "artifact": { "id", "title", "description", "icon", "visibility", "capabilities",
+                "createdAt", "updatedAt", "latest", "versionCount" },
+  "versions": [ { "version", "createdAt", "label", "size" } ],   // owner: all (ascending); viewer: only the shown one
+  "version":  { "version", "createdAt", "label", "size", "entry" },
+  "contentSrc": "/c/<id>/<n>/<cap>/index.html",                  // iframe src (entry path appended)
+  "rawUrl": "/a/<id>/raw?v=<n>",                                  // owner; viewers: "/a/<id>/raw"
+  "shareUrl": "https://artifact.example.com/a/<id>",             // PUBLIC_URL based
+  "isOwner": true
+}
+```
+Owner actions in the viewer (fetch, same-origin credentials, header `X-SA-CSRF: 1`):
+`PATCH /api/artifacts/<id>` `{visibility}` / `{title}`, `DELETE /api/artifacts/<id>` then go to
+`/`. Version switch = navigate to `/a/<id>?v=<n>`.
+Gallery: `GET /api/artifacts?q=&limit=200`; logout = `POST /api/logout` then go to `/login`.
+Login: `POST /api/login` `{secret}` → 204 → navigate to `next`; 401 → "Wrong token"; 429 → "Too many attempts".
+
+### JSON API
+
+JSON in/out (`application/json; charset=utf-8`). Errors: `{ "error": "<code>", "message": "<text>" }`
+— codes: `bad_request` 400, `unauthorized` 401, `csrf` 403, `not_found` 404, `conflict` 409,
+`too_large` 413, `unsupported_media_type` 415, `rate_limited` 429, `internal` 500.
+Everything owner-only except `/api/me`, `/api/login`, `/api/logout`.
+Request body limit: `ceil(MAX_PUBLISH_MB * 1.4) + 1` MB for publish, 4 KB for `/api/login`, 96 KB for
+database writes, 1 MB for everything else. `headersTimeout` is 30 s. Wrong methods → `405
+{"error":"method_not_allowed"}` with `Allow`.
+
+`ArtifactSummary`:
+```json
+{ "id", "title", "description", "icon", "visibility", "capabilities", "createdAt", "updatedAt",
+  "latest", "versionCount", "size", "url" }   // size = latest version total bytes; url = PUBLIC_URL + "/a/" + id
+```
+`ArtifactDetail` = summary + `"versions": [ { "version", "createdAt", "label", "entry", "size", "files": [ { "path", "size", "sha256", "type" } ] } ]` (ascending).
+
+| route | body / query | response |
+|---|---|---|
+| `GET /api/me` | — | `{ "owner": bool, "publicUrl", "version" }` |
+| `POST /api/login` | `{ "secret" }` | `204` + Set-Cookie, `401`, `429` |
+| `POST /api/logout` | — | `204` + expired cookie |
+| `GET /api/artifacts` | `?q=&limit=100&offset=0` (limit max 500; q = case-insensitive substring of title/description/id) | `{ "artifacts": [ArtifactSummary], "total" }` sorted by updatedAt desc |
+| `POST /api/artifacts` | PublishBody | `201 PublishResult` |
+| `GET /api/artifacts/<id>` | — | `ArtifactDetail` |
+| `PUT /api/artifacts/<id>` | PublishBody (+ `mode`, `remove`, `baseVersion`) | `200 PublishResult` (new version) |
+| `PATCH /api/artifacts/<id>` | `{ title?, description?, icon?, visibility?, capabilities?, revokeLinks? }` | `200 ArtifactDetail` (no new version) |
+| `DELETE /api/artifacts/<id>` | — | `204` |
+| `GET /api/artifacts/<id>/files/<path>?version=<n>` | — | raw bytes, `Content-Type: application/octet-stream`, `Content-Disposition: attachment`, `CSP: sandbox`, `X-Content-Type-Options: nosniff` (real type is in ArtifactDetail) |
+| `… /api/artifacts/<id>/db…` | see database table | |
+
+PublishBody (JSON):
+```json
+{
+  "title": "optional", "fallbackTitle": "optional", "description": "optional", "icon": "optional",
+  "visibility": "private|link (optional; create default private)", "label": "optional",
+  "entry": "index.html (default; must exist in the resulting file set)",
+  "capabilities": { "db": true },
+  "files": [ { "path": "index.html", "content": "<base64>", "encoding": "base64|utf8 (default base64)",
+               "contentType": "optional, e.g. text/css" } ],
+  "mode": "merge|replace (PUT only, default merge)",
+  "remove": [ "old.css" ],          // PUT merge mode only
+  "baseVersion": 2                  // PUT only: 409 conflict if latest !== baseVersion
+}
+```
+- `merge`: start from the latest version's files, add/replace the uploaded ones, drop `remove`.
+  `replace`: the version contains exactly the uploaded files. Create always behaves like replace.
+- At least one file on create. Duplicate paths in one request → 400.
+- Raw shortcut: `Content-Type: text/html` body = the entry file; metadata via query params
+  (`title`, `fallbackTitle`, `description`, `icon`, `visibility`, `label`). Works for POST and PUT.
+- Title precedence: explicit `title` > `<title>` of the entry HTML when the entry file was
+  uploaded in this request (first 64 KB scanned, entities `&amp; &lt; &gt; &quot; &#39;` decoded,
+  whitespace collapsed) > existing title (PUT) > `fallbackTitle` > `"Untitled"`.
+- Content type: valid `contentType` given (`/^[\w.+-]+\/[\w.+-]+(\s*;.*)?$/`) else by extension
+  (html, htm, css, js, mjs, json, map, txt, md, csv, xml, svg, png, jpg, jpeg, gif, webp, avif,
+  ico, bmp, woff, woff2, ttf, otf, mp3, wav, ogg, m4a, mp4, webm, mov, pdf, wasm, glb, gltf, zip)
+  else `application/octet-stream`; `text/*`, JSON, JS, SVG and XML types get `; charset=utf-8`.
+- Limits: decoded file ≤ MAX_FILE_MB, uploaded total ≤ MAX_PUBLISH_MB, files in version ≤ MAX_FILES → 413/400.
+
+PublishResult: `{ "artifact": ArtifactDetail, "version": <n>, "url": "<PUBLIC_URL>/a/<id>", "created": bool }`
+
+## Logging
+
+One line per request to stdout: `<iso> <method> <path> <status> <ms>ms`, with content
+capabilities redacted (`/c/<id>/<n>/***/…`), query strings dropped, `/healthz` skipped.
+Never log tokens, cookies or bodies.
+
+## CLI (`bin/self-artifact.js`)
+
+```
+self-artifact login [--server URL] [--token TOKEN]   save server + token (prompt / stdin if missing), verify with GET /api/artifacts?limit=1
+self-artifact logout                                  forget the token
+self-artifact status                                  show server, token source, whether auth works
+self-artifact publish <file.html|dir> [options]       print "Published v<n> · <visibility> · <url>"
+    --title T --description D --icon I --label L
+    --private | --link            visibility (default: server default on create, unchanged on update)
+    --file <published>=<source>   extra file for single-file publish (repeatable)
+    --entry <path>                directory mode entry (default index.html)
+    --id <id|url>                 update this artifact explicitly
+    --new                         create a new artifact even if this path was published before
+    --db                          enable the page database capability
+    --base-version N              conflict check
+    --json                        print the PublishResult JSON
+self-artifact list [-q TEXT] [--limit N] [--json]
+self-artifact info <id|url> [--json]                  metadata + versions
+self-artifact read <id|url> [--version N] [--path P] [--out DIR [--force]]   no --out: print file (default entry) to stdout; --out: download all files of the version (refuses to overwrite existing files without --force)
+self-artifact share <id|url> [--private]              visibility link (or private)
+self-artifact edit <id|url> [--title T] [--description D] [--icon I] [--db | --no-db]
+self-artifact delete <id|url> [--yes]                 asks for confirmation on a TTY unless --yes
+self-artifact open <id|url>                           print URL and open it in the browser (xdg-open / open / start)
+self-artifact db <id|url> collections
+self-artifact db <id|url> list <collection> [--limit N] [--offset N] [--where JSON]
+self-artifact db <id|url> get <collection> <docId>
+self-artifact db <id|url> set|update <collection> <docId> <json | @file | ->
+self-artifact db <id|url> add <collection> <json | @file | ->
+self-artifact db <id|url> delete <collection> [docId]
+self-artifact mcp                                     MCP server on stdio
+self-artifact serve                                   run the server (env config, see table above)
+self-artifact help | --help | --version
+```
+- Single-file mode: the file must be `.html`/`.htm`; it is uploaded as the entry `index.html`.
+  `--file` adds supporting files. Update uses `mode: "merge"` (supporting files from earlier
+  publishes are kept, like Claude's artifact tool).
+- Directory mode: every regular file under the dir (skip dotfiles/dot-dirs and `node_modules`,
+  don't follow symlinks) with its relative POSIX path; `mode: "replace"`; entry must exist.
+- Protected sources (CLI and MCP): the page, every `--file`/`files` source and a directory root are
+  refused (checked as given and via realpath) when inside the config dir, under `/proc`, `/sys`,
+  `/dev`, `/etc`, `/run`, `/var/run`, or when any path segment starts with `.`. `read --out` /
+  `out_dir` refuse the same locations and file names with `.`-prefixed segments or names that are
+  unsafe on Windows, validate the whole list before writing, and write via temp file + rename.
+- The token must be printable ASCII (0x21–0x7E); it is never printed (`status` shows the last 4 chars).
+- `open` only opens `<http(s) origin>/a/<id>` rebuilt from the server's URL (Windows: `rundll32 url.dll,FileProtocolHandler`).
+- Republish memory: `published.json` maps `"<server>|<absolute source path>"` → `{ id, updatedAt }`.
+  Without `--id`/`--new`, a remembered path updates that artifact (PUT); if the server answers 404
+  (deleted), create a new one and remember it. First publish of a path creates (POST).
+  `--id` also records the mapping.
+- `fallbackTitle` = source file/dir basename without extension (sent on every publish).
+- `<id|url>`: bare id, or any URL containing `/a/<id>` or `/c/<id>/`.
+- Config dir: `$SELF_ARTIFACT_CONFIG_DIR` || `$XDG_CONFIG_HOME/self-artifact` || `~/.config/self-artifact`;
+  files `config.json` `{ "server", "token" }` and `published.json`, both written with mode 0600
+  (dir 0700). Env `SELF_ARTIFACT_URL` / `SELF_ARTIFACT_TOKEN` override the config file.
+- Errors: `self-artifact: <message>` on stderr, exit code 1; 401 → hint to run `self-artifact login`.
+
+## MCP server (`self-artifact mcp`)
+
+JSON-RPC 2.0 over stdio, one JSON message per line; stdout carries only protocol messages
+(logs → stderr). Handles `initialize` (reply `protocolVersion` = the client's requested version
+when it looks like `YYYY-MM-DD`, else `2025-06-18`; `capabilities: { tools: { listChanged: false } }`;
+`serverInfo: { name: "self-artifact", version }`; short `instructions`), `notifications/initialized`
+(ignored), `ping`, `tools/list`, `tools/call`; unknown request methods → error `-32601`;
+notifications never get a response. Tool results: `{ content: [{ type: "text", text }], structuredContent?, isError? }`.
+
+Tools (same config, API client and republish memory as the CLI):
+- `publish_artifact` `{ file_path (required: .html file or directory; absolute, or relative to the server cwd), files? (object: published path → local source path), title?, description?, icon?, label?, visibility? ("private"|"link"), url? (existing artifact URL/id to update), new? (boolean), db? (boolean) }`
+- `list_artifacts` `{ query?, limit? }`
+- `read_artifact` `{ url (required), version?, path?, out_dir?, overwrite? }` → metadata + text of the file (default entry; text up to 200 KB) or, with out_dir, writes all files there (existing files only with overwrite: true)
+- `update_artifact` `{ url (required), title?, description?, icon?, visibility?, db? }` → metadata only (share / unshare / rename)
+- `delete_artifact` `{ url (required) }`
+- `artifact_data` `{ url (required), action ("collections"|"list"|"get"|"set"|"update"|"add"|"delete"), collection?, doc_id?, data?, where?, limit?, offset? }`
+
+## Implementation notes (behavior beyond the tables above)
+
+- Unknown fields in publish bodies, file entries, PATCH bodies and `capabilities` → 400 (catches typos).
+  In PATCH, `null` or `""` clears a field (a cleared title becomes `"Untitled"`); empty strings in a
+  publish body mean "not given". PUT without `entry` keeps the previous entry if it is still present.
+- `next` is normalized like a browser would (`new URL(next, base)`) before validation; anything that
+  leaves the origin or normalizes to a `//…` path becomes `/`.
+- Viewer-kind (`v`) content tokens additionally require the artifact to still be shared by link;
+  owner-kind (`o`) tokens work until they expire or the epoch changes (`revokeLinks`). Treat
+  owner full-page URLs as bearer links.
+- An expired token on `_sa/db/*` → `403 {"error":"expired"}` (JSON, for fetch callers); files and
+  `runtime.js` get the HTML "expired" page. A bare `/c/<id>/<n>/<cap>` redirects (301) to `…/<cap>/`.
+- Base64 decoding is strict (400 on malformed input) and also accepts the URL-safe alphabet.
+- `ADMIN_TOKEN` must be printable ASCII without spaces (it travels in a header).

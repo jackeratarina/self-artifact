@@ -1,0 +1,22 @@
+services:
+  self-artifact:
+    build: .
+    image: self-artifact:local
+    container_name: self-artifact
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      HOST: 0.0.0.0
+      PORT: "8080"
+      DATA_DIR: /data
+    volumes:
+      # Create it first (mkdir -p data) so it is owned by your user (uid 1000 = the image's `node` user).
+      - ./data:/data
+    ports:
+      # Loopback only: put a reverse proxy or a Cloudflare tunnel in front for public access.
+      - "127.0.0.1:${HOST_PORT:-8787}:8080"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

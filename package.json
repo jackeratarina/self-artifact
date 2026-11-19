@@ -1,0 +1,24 @@
+{
+  "name": "self-artifact",
+  "version": "0.1.0",
+  "description": "Self-hosted artifacts: publish HTML pages from Claude Code (or any CLI) to your own server and get a private, shareable URL.",
+  "type": "module",
+  "bin": {
+    "self-artifact": "bin/self-artifact.js"
+  },
+  "main": "src/server/index.js",
+  "scripts": {
+    "start": "node src/server/index.js",
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "files": [
+    "bin",
+    "src",
+    "skills",
+    "docs",
+    "README.md"
+  ]
+}
