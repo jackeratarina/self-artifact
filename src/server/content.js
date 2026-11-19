@@ -4,8 +4,9 @@
 import fsp from 'node:fs/promises';
 import { pipeline } from 'node:stream';
 import {
-  HttpError, notFound, methodNotAllowed, decodeSegment, headerValue, send, escapeHtml,
+  HttpError, notFound, methodNotAllowed, decodeSegment, headerValue, send, escapeHtml, HTML_NO_STORE, HTML_FILE_CACHE,
 } from './http.js';
+import { isHtmlType } from './mime.js';
 import { ID_RE, VERSION_RE } from './validate.js';
 import { verifyCap } from './tokens.js';
 import { renderRuntime } from './runtime.js';
@@ -67,7 +68,7 @@ function sendExpired(app, res, id) {
     '<body><main><h1>This link has expired</h1><p>Content links are temporary. ' +
     `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">Open the artifact page</a> to get a fresh one.</p>` +
     '</main></body></html>';
-  send(res, 403, { 'Content-Type': 'text/html; charset=utf-8' }, html);
+  send(res, 403, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': HTML_NO_STORE }, html);
 }
 
 async function openBlob(app, meta, file) {
@@ -108,7 +109,8 @@ export async function streamBlob(app, req, res, meta, file, status, headers, ran
 
 async function serveFile(app, req, res, meta, file) {
   const etag = `"${file.sha256}"`;
-  const cacheHeaders = { 'Cache-Control': 'private, max-age=3600', ETag: etag, 'Accept-Ranges': 'bytes' };
+  const cacheControl = isHtmlType(file.type) ? HTML_FILE_CACHE : 'private, max-age=3600';
+  const cacheHeaders = { 'Cache-Control': cacheControl, ETag: etag, 'Accept-Ranges': 'bytes' };
   if (etagMatches(headerValue(req, 'if-none-match'), etag)) {
     res.writeHead(304, cacheHeaders);
     res.end();

@@ -2,7 +2,7 @@
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import * as pages from '../web/pages.js';
-import { notFound, methodNotAllowed, send, redirect, escapeHtml } from './http.js';
+import { notFound, methodNotAllowed, send, redirect, escapeHtml, HTML_NO_STORE } from './http.js';
 import { ID_RE, VERSION_RE } from './validate.js';
 import { contentUrl } from './tokens.js';
 import { ASSET_TYPES } from './mime.js';
@@ -47,7 +47,7 @@ export function sanitizeNext(v) {
 }
 
 function html(res, status, body, headers = {}) {
-  send(res, status, { 'Content-Type': 'text/html; charset=utf-8', ...headers }, body);
+  send(res, status, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': HTML_NO_STORE, ...headers }, body);
 }
 
 export function renderError(app, { status, message, showLogin }) {

@@ -58,7 +58,7 @@ describe('viewer page access', () => {
     const r = await view(a.id);
     assert.equal(r.status, 200);
     assert.match(r.headers.get('content-type'), /^text\/html; charset=utf-8/);
-    assert.equal(r.headers.get('cache-control'), 'no-store');
+    assert.equal(r.headers.get('cache-control'), 'no-store, no-transform');
     const d = r.data;
     assert.equal(d.isOwner, true);
     assert.deepEqual(Object.keys(d.artifact).sort(), ['capabilities', 'createdAt', 'description', 'icon', 'id', 'latest', 'title',
@@ -243,8 +243,11 @@ describe('content serving', () => {
     const f = a.versions[0].files.find((x) => x.path === 'style.css');
     let r = await s.get(`${prefix}style.css`, { bearer: false });
     expectContentHeaders(r);
-    assert.equal(r.headers.get('cache-control'), 'private, max-age=3600');
+    assert.equal(r.headers.get('cache-control'), 'private, max-age=3600', 'non-HTML stays compressible at the edge');
     assert.equal(r.headers.get('etag'), `"${f.sha256}"`);
+    const h = await s.get(`${prefix}index.html`, { bearer: false });
+    assert.equal(h.status, 200);
+    assert.equal(h.headers.get('cache-control'), 'private, max-age=3600, no-transform', 'proxies must not rewrite artifact HTML');
     assert.equal(r.headers.get('accept-ranges'), 'bytes');
     assert.equal(r.headers.get('content-length'), String(f.size));
 
@@ -363,7 +366,7 @@ describe('capability tokens', () => {
       assert.equal(r.status, 403, why);
       assert.match(r.text, /This link has expired/, why);
       assert.match(r.headers.get('content-type'), /^text\/html/, why);
-      assert.equal(r.headers.get('cache-control'), 'no-store', why);
+      assert.equal(r.headers.get('cache-control'), 'no-store, no-transform', why);
       expectContentHeaders(r, why);
     }
     const r = await s.get(`/c/${a.id}/1/${v1cap}/index.html`, { bearer: false });

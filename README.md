@@ -54,6 +54,11 @@ Then, in Cloudflare Zero Trust → Networks → Tunnels → your tunnel → **Pu
 subdomain `artifact`, your domain, service type **HTTP**, URL `self-artifact:8080`.
 If `cloudflared` runs on the host instead, use `http://127.0.0.1:8787` and skip the overlay.
 
+Cloudflare's Web Analytics auto-injection and Email Address Obfuscation rewrite HTML in transit.
+self-artifact sends `Cache-Control: no-transform` on every HTML response, so app pages and
+artifacts arrive exactly as published. As a result Cloudflare doesn't compress HTML; other files
+are still compressed.
+
 ### Without Docker
 
 ```bash

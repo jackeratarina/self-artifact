@@ -261,7 +261,8 @@ describe('security headers on pages and API', () => {
     assert.equal(r.headers.get('x-frame-options'), 'DENY', what);
     assert.equal(r.headers.get('x-content-type-options'), 'nosniff', what);
     assert.equal(r.headers.get('referrer-policy'), 'same-origin', what);
-    assert.equal(r.headers.get('cache-control'), 'no-store', what);
+    const isHtml = /^text\/html/.test(r.headers.get('content-type') || '');
+    assert.equal(r.headers.get('cache-control'), isHtml ? 'no-store, no-transform' : 'no-store', what);
     assert.equal(r.headers.get('access-control-allow-origin'), null, what);
   };
 

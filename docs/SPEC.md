@@ -136,8 +136,11 @@ a sandboxed iframe whose `src` is a capability URL:
   - `Access-Control-Allow-Origin: *` (sandboxed pages have origin `null`; module scripts,
     fonts and fetch() of sibling files need CORS)
   - `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`
-  - files: `Cache-Control: private, max-age=3600`, `ETag: "<sha256>"` (304 on If-None-Match),
+  - files: `Cache-Control: private, max-age=3600` (HTML files add `no-transform`), `ETag: "<sha256>"` (304 on If-None-Match),
     `Accept-Ranges: bytes` with single-range `Range` support (206/416), HEAD supported.
+  - `no-transform` on every HTML response (artifact files, the expired-link page, app pages and
+    error pages) keeps proxies from rewriting markup: behind Cloudflare, HTML otherwise gets the
+    Web Analytics beacon injected and email addresses obfuscated. Other types stay compressible.
   - `OPTIONS /c/...` → 204 with `Access-Control-Allow-Methods: GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS`,
     `Access-Control-Allow-Headers: content-type`, `Access-Control-Max-Age: 600`.
 
@@ -205,7 +208,7 @@ Database HTTP endpoints — identical sub-paths under two bases:
 All page responses (not `/c/`) carry:
 `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-src 'self' <CONTENT_URL origin if set>; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'`,
 `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`,
-`Cache-Control: no-store`.
+`Cache-Control: no-store` (HTML responses: `no-store, no-transform`).
 
 | route | behavior |
 |---|---|

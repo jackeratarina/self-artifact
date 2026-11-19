@@ -245,6 +245,14 @@ export function jsonError(err) {
   return { error: err.code, message: err.message };
 }
 
+/**
+ * Cache-Control for HTML responses. `no-transform` keeps proxies from rewriting the markup:
+ * behind Cloudflare, HTML otherwise gets the Web Analytics beacon injected and email addresses
+ * rewritten (Email Obfuscation), artifacts included. Other types stay compressible at the edge.
+ */
+export const HTML_NO_STORE = 'no-store, no-transform';
+export const HTML_FILE_CACHE = 'private, max-age=3600, no-transform';
+
 /** Security headers for everything that is not artifact content (pages, API, assets). */
 export function applyPageHeaders(res, settings) {
   res.setHeader('Content-Security-Policy', settings.pageCsp);

@@ -8,7 +8,9 @@ import { Store } from './store.js';
 import { DbStore } from './db.js';
 import { createAuth } from './auth.js';
 import { createDbLimiter } from './ratelimit.js';
-import { HttpError, parseTarget, applyPageHeaders, applyContentHeaders, send, sendJson, jsonError } from './http.js';
+import {
+  HttpError, parseTarget, applyPageHeaders, applyContentHeaders, send, sendJson, jsonError, HTML_NO_STORE,
+} from './http.js';
 import { handleApi } from './api.js';
 import { handleContent } from './content.js';
 import { handlePage, renderError } from './views.js';
@@ -37,7 +39,7 @@ function respondError(app, req, res, ctx, err) {
       showLogin = !ctx.identity().owner;
     } catch { /* ignore */ }
     const body = renderError(app, { status: e.status, message: e.message, showLogin });
-    send(res, e.status, { 'Content-Type': 'text/html; charset=utf-8', ...headers }, body);
+    send(res, e.status, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': HTML_NO_STORE, ...headers }, body);
   }
 }
 
