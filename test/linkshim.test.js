@@ -17,7 +17,7 @@ describe('insertion point', () => {
       `<!doctype html><html lang="en">${SHIM}<body><header>h</header>`, '<header> is not <head>');
     assert.equal(inject('<!doctype html><title>t</title><p>x'), `<!doctype html>${SHIM}<title>t</title><p>x`);
     assert.equal(inject('<p>fragment</p>'), `${SHIM}<p>fragment</p>`);
-    assert.equal(inject('﻿<p>bom</p>'), `﻿${SHIM}<p>bom</p>`);
+    assert.equal(inject('\ufeff<p>bom</p>'), `\ufeff${SHIM}<p>bom</p>`);
     assert.equal(inject(''), SHIM);
   });
 

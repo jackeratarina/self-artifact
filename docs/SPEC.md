@@ -222,6 +222,7 @@ All page responses (not `/c/`) carry:
 | `GET /` | owner → gallery page; else 302 `/login?next=%2F` |
 | `GET /login?next=<path>` | login page; if already owner → 302 to next. `next` must be a local path (starts with `/`, not `//` or `/\`), else `/` |
 | `GET /a/<id>` (`?v=<n>` owner only) | viewer page. Owner: full data, `k=o`. Non-owner + `visibility=link`: latest version only, `k=v`. Non-owner otherwise (private or missing) → 302 `/login?next=/a/<id>`. Owner + missing artifact/version → 404 page. `/a/<id>/` → 301 to `/a/<id>` |
+| `GET /a/<id>/og.png` | link-preview card (`src/server/og/`): 1200×630 PNG with title, description, `preview.details`, the PUBLIC_URL host and the gallery tile's tint and initial (Be Vietnam Pro, SIL OFL). Owner always; others only while `visibility=link`, else 404. `Cache-Control: private, max-age=3600`, `ETag: "og-<hash>"` (304), in-memory LRU of 64 cards. Dates use the process time zone (`TZ`, default UTC). The viewer page links it with Open Graph / Twitter tags (`og:title`, `og:description` = description or details, `og:url`, `og:image` + type/size/alt, `twitter:card=summary_large_image`) |
 | `GET /a/<id>/raw` (`?v=<n>` owner only) | same access rules; 302 to a fresh content URL of the entry file (full-page view without the shell) |
 | `GET /c/...` | content (above) |
 | `GET /assets/<name>` | static file from `src/web/assets/`; name must match `/^[a-z0-9][a-z0-9._-]*\.(css|js|svg|png|ico|woff2)$/`; `Cache-Control: public, max-age=86400` |
@@ -254,6 +255,8 @@ escaped as `\u003c` `\u003e` `\u0026` `\u2028` `\u2029`. `data`:
   "contentSrc": "/c/<id>/<n>/<cap>/index.html",                  // iframe src (entry path appended)
   "rawUrl": "/a/<id>/raw?v=<n>",                                  // owner; viewers: "/a/<id>/raw"
   "shareUrl": "https://artifact.example.com/a/<id>",             // PUBLIC_URL based
+  "preview": { "image": "https://artifact.example.com/a/<id>/og.png?v=<hash>",  // hash of the card's content
+               "details": "Updated 29 Nov 2026, 18:29 GMT+7 · Version 2 · 4 files" },
   "isOwner": true
 }
 ```

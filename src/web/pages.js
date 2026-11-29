@@ -70,7 +70,7 @@ function iconEmoji(word) {
 }
 
 // Same algorithm as SA.tintIndex in assets/icons.js.
-function tintIndex(seed) {
+export function tintIndex(seed) {
   const s = String(seed ?? '');
   let h = 0;
   for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
@@ -78,7 +78,7 @@ function tintIndex(seed) {
 }
 
 // Same algorithm as SA.initialOf in assets/icons.js.
-function initialOf(title) {
+export function initialOf(title) {
   const s = String(title ?? '').trim();
   const m = s.match(/[\p{L}\p{N}]/u);
   return (m ? m[0] : (Array.from(s)[0] || '?')).toUpperCase();
@@ -399,6 +399,35 @@ function deleteDialog(title) {
 `;
 }
 
+/**
+ * Link-preview tags (Open Graph + Twitter) for the viewer page. `preview` comes from the server:
+ * { image: absolute URL of /a/<id>/og.png, details: "Updated … · Version …" }.
+ */
+function previewMeta({ title, description, preview, url }) {
+  const p = preview && typeof preview === 'object' ? preview : {};
+  const image = /^https?:\/\//i.test(String(p.image ?? '')) ? String(p.image) : '';
+  const pageUrl = /^https?:\/\//i.test(String(url ?? '')) ? String(url) : '';
+  const summary = description || String(p.details ?? '');
+  const tags = [
+    ['name', 'description', summary],
+    ['property', 'og:type', 'website'],
+    ['property', 'og:site_name', PRODUCT],
+    ['property', 'og:title', title],
+    ['property', 'og:description', summary],
+    ['property', 'og:url', pageUrl],
+    ['property', 'og:image', image],
+    ['property', 'og:image:type', image && 'image/png'],
+    ['property', 'og:image:width', image && '1200'],
+    ['property', 'og:image:height', image && '630'],
+    ['property', 'og:image:alt', image && title],
+    ['name', 'twitter:card', image ? 'summary_large_image' : 'summary'],
+    ['name', 'twitter:title', title],
+    ['name', 'twitter:description', summary],
+    ['name', 'twitter:image', image],
+  ];
+  return tags.filter(([, , v]) => v).map(([attr, key, v]) => `<meta ${attr}="${key}" content="${esc(v)}">\n`).join('');
+}
+
 export function renderViewerPage({ assetVersion, data } = {}) {
   const d = data && typeof data === 'object' ? data : {};
   const a = d.artifact && typeof d.artifact === 'object' ? d.artifact : {};
@@ -428,8 +457,7 @@ ${isOwner ? deleteDialog(title) : ''}<div class="toast" id="toast" role="status"
 ${iconTemplate()}
 <script type="application/json" id="sa-data">${jsonForScript(d)}</script>`;
 
-  const head = `<meta property="og:title" content="${esc(title)}">\n` +
-    (description ? `<meta name="description" content="${esc(description)}">\n<meta property="og:description" content="${esc(description)}">\n` : '');
+  const head = previewMeta({ title, description, preview: d.preview, url: d.shareUrl });
 
   return documentHtml({
     title,

@@ -1,4 +1,5 @@
-// HTML routes (/, /login, /a/<id>, /a/<id>/raw), static assets, favicon, health check.
+// HTML routes (/, /login, /a/<id>, /a/<id>/raw, /a/<id>/og.png), static assets, favicon, health check.
+import crypto from 'node:crypto';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import * as pages from '../web/pages.js';
@@ -7,9 +8,10 @@ import { ID_RE, VERSION_RE } from './validate.js';
 import { contentUrl } from './tokens.js';
 import { ASSET_TYPES } from './mime.js';
 import { rateLimited } from './auth.js';
+import { renderCard } from './og/card.js';
 
 const ASSET_RE = /^[a-z0-9][a-z0-9._-]*\.(css|js|svg|png|ico|woff2)$/;
-const VIEWER_RE = /^\/a\/([^/]+)(\/|\/raw)?$/;
+const VIEWER_RE = /^\/a\/([^/]+)(\/|\/raw|\/og\.png)?$/;
 
 // The agent guide at /skill.md: skills/self-artifact/SKILL.md (a Claude Code skill file) with its
 // example server URL replaced by this server's PUBLIC_URL. Public on purpose: instructions, no secrets.
@@ -103,6 +105,7 @@ async function serveAssetFile(app, res, name, type) {
 
 function viewerData(app, meta, ver, k, isOwner) {
   const s = app.settings;
+  const preview = previewOf(app, meta);
   const versionInfo = (v) => ({ version: v.version, createdAt: v.createdAt, label: v.label, size: v.size });
   return {
     artifact: {
@@ -122,8 +125,65 @@ function viewerData(app, meta, ver, k, isOwner) {
     contentSrc: contentUrl(s, meta, ver.version, k, ver.entry),
     rawUrl: isOwner ? `/a/${meta.id}/raw?v=${ver.version}` : `/a/${meta.id}/raw`,
     shareUrl: `${s.publicUrl}/a/${meta.id}`,
+    preview: { image: `${s.publicUrl}/a/${meta.id}/og.png?v=${preview.hash}`, details: preview.details },
     isOwner,
   };
+}
+
+// ---------------------------------------------------------------- link-preview card (Open Graph image)
+
+// Dates on cards use the process time zone (TZ, default UTC), with the zone shown.
+const CARD_DATE = new Intl.DateTimeFormat('en-GB', {
+  day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZoneName: 'short',
+});
+const PREVIEW_CACHE_MAX = 64;
+const previewCache = new Map(); // key → { png, etag }, least recently used first
+
+/** What the card shows, plus a short hash of it for the og:image URL and the ETag. */
+export function previewOf(app, meta) {
+  const latest = meta.versions[meta.versions.length - 1];
+  const parts = [`Updated ${CARD_DATE.format(new Date(latest.createdAt))}`, `Version ${latest.version}`];
+  if (latest.files.length > 1) parts.push(`${latest.files.length} files`);
+  const details = parts.join(' · ');
+  let host = '';
+  try {
+    host = new URL(app.settings.publicUrl).host;
+  } catch { /* validated at startup */ }
+  const card = {
+    title: meta.title, description: meta.description || '', details, host,
+    tint: pages.tintIndex(meta.id), initial: pages.initialOf(meta.title),
+  };
+  const key = JSON.stringify(card);
+  const hash = crypto.createHash('sha256').update(key).digest('base64url').slice(0, 16);
+  return { card, key, hash, details };
+}
+
+/**
+ * GET /a/<id>/og.png: the card for link previews. Owner always; others only while the artifact is
+ * shared by link (a private artifact's title never reaches link crawlers).
+ */
+function previewImage(app, req, res, ctx, id) {
+  const ident = ctx.identity();
+  if (ident.retryAfter > 0) throw rateLimited(ident.retryAfter);
+  const meta = app.store.get(id);
+  if (!meta || (!ident.owner && meta.visibility !== 'link')) throw notFound('This artifact does not exist or is not shared.');
+  const { card, key, hash } = previewOf(app, meta);
+  let entry = previewCache.get(key);
+  if (entry) {
+    previewCache.delete(key); // move to the most recently used end
+  } else {
+    entry = { png: renderCard(card), etag: `"og-${hash}"` };
+    if (previewCache.size >= PREVIEW_CACHE_MAX) previewCache.delete(previewCache.keys().next().value);
+  }
+  previewCache.set(key, entry);
+  const headers = { 'Content-Type': 'image/png', 'Cache-Control': 'private, max-age=3600', ETag: entry.etag };
+  const inm = req.headers['if-none-match'];
+  if (typeof inm === 'string' && inm.split(',').some((t) => t.trim().replace(/^W\//, '') === entry.etag)) {
+    res.writeHead(304, headers);
+    res.end();
+    return;
+  }
+  send(res, 200, headers, entry.png);
 }
 
 function viewer(app, res, ctx, id, raw) {
@@ -193,6 +253,7 @@ export async function handlePage(app, req, res, ctx) {
   const [, id, suffix] = viewerMatch;
   if (!ID_RE.test(id)) throw notFound('This artifact does not exist or was deleted.');
   if (suffix === '/') return redirect(res, 301, `/a/${id}${ctx.search ? `?${ctx.search}` : ''}`);
+  if (suffix === '/og.png') return previewImage(app, req, res, ctx, id);
   return viewer(app, res, ctx, id, suffix === '/raw');
 }
 

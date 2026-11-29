@@ -176,6 +176,17 @@ Anyone who can open the page can read and write its database, so render stored v
 text. Limits: 64 KB per document and 2 MB per artifact by default, plus per-client request rate
 limits (writes 10/s, reads 30/s; a `429` rejects with `err.retryAfter`, and `subscribe` backs off).
 
+## Link previews
+
+When you paste the link of a shared artifact into Slack, Zalo, Messenger, Telegram, Discord or
+X, the preview shows a generated card with the title, description, last update (date and time),
+version and server. The viewer page carries Open Graph and Twitter tags pointing at
+`/a/<id>/og.png`, a 1200×630 PNG in the artifact's gallery colour. Private artifacts get no card
+for anyone but you, so their titles never reach link crawlers. Set `TZ` (for example
+`Asia/Ho_Chi_Minh`) to show times in your zone. The server renders the card itself, with no
+dependencies, using the bundled [Be Vietnam Pro](https://github.com/bettergui/BeVietnamPro)
+fonts (SIL Open Font License, `src/server/og/fonts/OFL.txt`).
+
 ## Security model
 
 - **One owner.** `ADMIN_TOKEN` is the API bearer token and the web login. An optional
@@ -222,6 +233,7 @@ limits (writes 10/s, reads 30/s; a `429` rejects with `err.retryAfter`, and `sub
 | `TRUST_PROXY` | `false` | trust `CF-Connecting-IP` / `X-Forwarded-*` |
 | `MAX_FILE_MB` / `MAX_PUBLISH_MB` / `MAX_FILES` | `25` / `64` / `500` | upload limits |
 | `CONTENT_TOKEN_TTL_HOURS` | `24` | lifetime of signed content URLs |
+| `TZ` | `UTC` | time zone for dates on link-preview cards, e.g. `Asia/Ho_Chi_Minh` |
 | `DB_MAX_KB` | `2048` | page database size per artifact |
 
 ## HTTP API

@@ -388,3 +388,19 @@ test('every element id the client scripts look up exists in its page', () => {
     for (const id of ['toast', 'sa-icons']) assert.ok(pages[script].includes(`id="${id}"`), `${script} page has #${id}`);
   }
 });
+
+test('renderViewerPage: link-preview tags are escaped and need absolute http(s) URLs', () => {
+  const data = viewerData();
+  data.artifact.title = HOSTILE;
+  data.artifact.description = '';
+  data.preview = { image: 'https://a.example/a/x/og.png?v=1&b="2"', details: HOSTILE };
+  let html = renderViewerPage({ assetVersion: '1', data });
+  assertNoRawHostile(html);
+  assert.ok(html.includes('<meta property="og:image" content="https://a.example/a/x/og.png?v=1&amp;b=&quot;2&quot;">'));
+  assert.ok(html.includes('<meta name="twitter:card" content="summary_large_image">'));
+  assert.match(html, /<meta property="og:description" content="&lt;\/script&gt;/);
+  data.preview = { image: 'javascript:alert(1)', details: 'x' };
+  html = renderViewerPage({ assetVersion: '1', data });
+  assert.doesNotMatch(html, /og:image"/);
+  assert.ok(html.includes('<meta name="twitter:card" content="summary">'));
+});

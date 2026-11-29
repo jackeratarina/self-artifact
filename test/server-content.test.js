@@ -499,3 +499,62 @@ describe('link script in served HTML', () => {
     assert.equal(r.status, 416);
   });
 });
+
+describe('link preview card (/a/<id>/og.png)', () => {
+  const pngSize = (buf) => [buf.readUInt32BE(16), buf.readUInt32BE(20)];
+  const getPng = async (p, opts = {}) => {
+    const res = await fetch(s.base + p, { headers: opts.bearer === false ? (opts.headers || {}) : { authorization: `Bearer ${TOKEN}`, ...(opts.headers || {}) }, method: opts.method || 'GET' });
+    return { status: res.status, headers: res.headers, body: Buffer.from(await res.arrayBuffer()) };
+  };
+
+  test('owner gets a 1200×630 PNG with ETag, 304 and HEAD; others only while shared by link', async () => {
+    const a = await publish({ title: 'Phương án đổi CIDR', description: 'Ghi chú' }, [file('index.html', page)]);
+    let r = await getPng(`/a/${a.id}/og.png`);
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get('content-type'), 'image/png');
+    assert.equal(r.headers.get('cache-control'), 'private, max-age=3600');
+    assert.deepEqual([...r.body.subarray(1, 4)], [0x50, 0x4e, 0x47]);
+    assert.deepEqual(pngSize(r.body), [1200, 630]);
+    const etag = r.headers.get('etag');
+    assert.match(etag, /^"og-[\w-]{16}"$/);
+    r = await getPng(`/a/${a.id}/og.png`, { headers: { 'if-none-match': etag } });
+    assert.equal(r.status, 304);
+    r = await getPng(`/a/${a.id}/og.png`, { method: 'HEAD' });
+    assert.equal(r.status, 200);
+    assert.equal(r.body.length, 0);
+    assert.equal((await getPng(`/a/${a.id}/og.png`, { method: 'POST' })).status, 405);
+
+    assert.equal((await getPng(`/a/${a.id}/og.png`, { bearer: false })).status, 404, 'private: no card, no title for crawlers');
+    await s.patch(a.id, { visibility: 'link' });
+    r = await getPng(`/a/${a.id}/og.png`, { bearer: false });
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get('etag'), etag);
+    await s.patch(a.id, { visibility: 'private' });
+    assert.equal((await getPng(`/a/${a.id}/og.png`, { bearer: false })).status, 404);
+    assert.equal((await getPng(`/a/${'z'.repeat(24)}/og.png`)).status, 404);
+  });
+
+  test('viewer page carries Open Graph and Twitter tags; the image URL changes with the card', async () => {
+    const a = await publish({ title: 'Card "test" <b>', description: 'About & more' }, [file('index.html', page), file('a.css', 'x')]);
+    let v = await view(a.id);
+    const image = v.data.preview.image;
+    assert.match(image, new RegExp(`^${PUBLIC}/a/${a.id}/og\\.png\\?v=[\\w-]{16}$`));
+    assert.match(v.data.preview.details, /^Updated \d{1,2} [A-Z][a-z]{2} \d{4}, \d{2}:\d{2} .+ · Version 1 · 2 files$/);
+    assert.ok(v.text.includes(`<meta property="og:image" content="${image}">`));
+    assert.ok(v.text.includes('<meta property="og:title" content="Card &quot;test&quot; &lt;b&gt;">'));
+    assert.ok(v.text.includes('<meta property="og:description" content="About &amp; more">'));
+    assert.ok(v.text.includes(`<meta property="og:url" content="${PUBLIC}/a/${a.id}">`));
+    assert.ok(v.text.includes('<meta name="twitter:card" content="summary_large_image">'));
+    assert.ok(v.text.includes('<meta property="og:image:width" content="1200">'));
+
+    await s.patch(a.id, { visibility: 'link' });
+    const anon = await view(a.id, { bearer: false });
+    assert.equal(anon.status, 200);
+    assert.ok(anon.text.includes(`<meta property="og:image" content="${image}">`), 'link viewers (and crawlers) get the same tags');
+
+    await s.patch(a.id, { title: 'Renamed card' });
+    v = await view(a.id);
+    assert.notEqual(v.data.preview.image, image, 'new title, new image URL');
+    assert.ok(v.text.includes('<meta property="og:title" content="Renamed card">'));
+  });
+});
