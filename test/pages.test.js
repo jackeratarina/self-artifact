@@ -143,6 +143,7 @@ test('renderLoginPage returns a complete, CSP-safe document', () => {
   assert.match(html, /ADMIN_TOKEN/);
   assert.match(html, /<script src="\/assets\/login\.js\?v=1a2b3c"><\/script>/);
   assert.match(html, /method="post" action="\/api\/login"/);
+  assert.match(html, /<a href="\/skill\.md">\/skill\.md<\/a>/);
 });
 
 test('renderLoginPage only keeps local next paths', () => {
@@ -189,6 +190,7 @@ test('renderGalleryPage returns the gallery shell with publish instructions', ()
   assert.ok(html.includes('self-artifact login --server https://artifact.example.com'));
   assert.ok(html.includes('self-artifact publish page.html'));
   assert.ok(html.includes('publish_artifact'));
+  assert.ok(html.includes('<a href="/skill.md">https://artifact.example.com/skill.md</a>'));
   assert.match(html, /<input [^>]*id="search"[^>]*type="search"/);
   assert.match(html, /id="sign-out"/);
   for (const name of ['link', 'lock', 'globe', 'check', 'copy']) {

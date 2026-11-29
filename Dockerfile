@@ -12,6 +12,7 @@ WORKDIR /app
 COPY package.json ./
 COPY bin ./bin
 COPY src ./src
+COPY skills ./skills
 
 RUN mkdir -p /data && chown node:node /data
 USER node

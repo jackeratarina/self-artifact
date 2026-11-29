@@ -52,8 +52,8 @@ function checkAdminToken(token) {
 
 function checkAdminPassword(password) {
   if (password === null || password === undefined || password === '') return;
-  if (typeof password !== 'string' || password.length < 16) {
-    throw new Error('ADMIN_PASSWORD is too short; it must be at least 16 characters (or leave it unset and sign in with ADMIN_TOKEN)');
+  if (typeof password !== 'string' || password.length < 12) {
+    throw new Error('ADMIN_PASSWORD is too short; it must be at least 12 characters (or leave it unset and sign in with ADMIN_TOKEN)');
   }
 }
 

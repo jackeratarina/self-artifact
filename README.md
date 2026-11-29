@@ -106,8 +106,12 @@ write dot-files and won't overwrite existing files without `--force`.
 
 ```bash
 claude mcp add --scope user self-artifact -- self-artifact mcp
-mkdir -p ~/.claude/skills && cp -r skills/self-artifact ~/.claude/skills/
+mkdir -p ~/.claude/skills/self-artifact
+curl -fsS https://artifact.example.com/skill.md -o ~/.claude/skills/self-artifact/SKILL.md
 ```
+
+The last line installs the skill from your server with your URL filled in. Copying
+`skills/self-artifact` from this repo works too.
 
 Then ask Claude for what you want, for example: *"make a dashboard of these numbers and
 publish it as a self-artifact"*. The MCP server provides these tools:
@@ -122,6 +126,17 @@ publish it as a self-artifact"*. The MCP server provides these tools:
 The skill teaches Claude the page contract, covering relative paths, sandbox limits, dark
 mode, phone widths and the database. Any other MCP client (Codex, Cursor and others) can
 run `self-artifact mcp` the same way.
+
+### Any other agent
+
+The server publishes an agent guide at **`/skill.md`**, e.g.
+`https://artifact.example.com/skill.md`. It is the skill file from `skills/self-artifact/` with
+your server's URL filled in. It covers the page contract and three ways to connect: the MCP
+tools, the CLI, and plain HTTP with `curl` for agents that have neither. Tell the agent to read
+it, for example *"read https://artifact.example.com/skill.md, then publish this report there"*.
+For the HTTP route, put the token in the agent's `SELF_ARTIFACT_TOKEN` environment variable
+rather than pasting it into the chat. The guide is public, holds no secrets, and is linked from
+the sign-in page so an agent that only knows the server URL can find it.
 
 ## The page contract
 
@@ -159,7 +174,7 @@ limits (writes 10/s, reads 30/s; a `429` rejects with `err.retryAfter`, and `sub
 ## Security model
 
 - **One owner.** `ADMIN_TOKEN` is the API bearer token and the web login. An optional
-  `ADMIN_PASSWORD` (16+ chars) also works for the web login. Web sessions are HMAC-signed
+  `ADMIN_PASSWORD` (12+ chars) also works for the web login. Web sessions are HMAC-signed
   cookies (`HttpOnly`, `SameSite=Lax`, `Secure` + HSTS over HTTPS, 30 days). Rotating the token
   or password signs out every session. Cookie-authenticated writes need an `X-SA-CSRF` header,
   and the API never sends CORS headers.
@@ -194,7 +209,7 @@ limits (writes 10/s, reads 30/s; a `429` rejects with `err.retryAfter`, and `sub
 |---|---|---|
 | `ADMIN_TOKEN` | — | **required**, ≥ 24 chars |
 | `PUBLIC_URL` | `http://localhost:<PORT>` | base for share links |
-| `ADMIN_PASSWORD` | — | optional extra web-login secret (≥ 16 chars) |
+| `ADMIN_PASSWORD` | — | optional extra web-login secret (≥ 12 chars) |
 | `SESSION_SECRET` | derived from token | signing key for cookies and content URLs |
 | `HOST` / `PORT` | `127.0.0.1` / `8080` | the Docker image listens on `0.0.0.0:8080` |
 | `DATA_DIR` | `./data` | storage root (`/data` in Docker) |

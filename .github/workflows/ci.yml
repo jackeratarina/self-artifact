@@ -40,5 +40,6 @@ jobs:
             http://127.0.0.1:8080/api/artifacts | tee /tmp/publish.json
           grep -q '"version":1' /tmp/publish.json
           curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/artifacts | grep -q 'CI smoke'
+          curl -fsS http://127.0.0.1:8080/skill.md | grep -q '^SA=http://127.0.0.1:8080$'
       - if: always()
         run: docker logs sa || true

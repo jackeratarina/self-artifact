@@ -1,6 +1,6 @@
 {
   "name": "self-artifact",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Self-hosted artifacts: publish HTML pages from Claude Code (or any CLI) to your own server and get a private, shareable URL.",
   "type": "module",
   "bin": {

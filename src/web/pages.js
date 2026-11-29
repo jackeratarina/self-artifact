@@ -194,6 +194,7 @@ export function renderLoginPage({ next, error, assetVersion } = {}) {
 <button class="btn btn-primary btn-block" id="login-submit" type="submit">Sign in</button>
 </form>
 <p class="panel-hint">The token is the server's <code>ADMIN_TOKEN</code> (or <code>ADMIN_PASSWORD</code>, if one is set).</p>
+<p class="panel-hint">Connecting an AI agent? Have it read <a href="/skill.md">/skill.md</a> to learn how to publish here.</p>
 <noscript><p class="noscript">Signing in needs JavaScript.</p></noscript>
 </div>
 </main>`;
@@ -284,7 +285,7 @@ ${MARK}
 <li class="step"><span class="step-n">1</span><div class="step-body"><p class="step-title">Connect the CLI to this server</p>${commandHtml(`self-artifact login --server ${server}`)}</div></li>
 <li class="step"><span class="step-n">2</span><div class="step-body"><p class="step-title">Publish a page</p>${commandHtml('self-artifact publish page.html')}</div></li>
 </ol>
-<p class="empty-note">Using Claude Code? Add the MCP server with <code>claude mcp add self-artifact -- self-artifact mcp</code> and ask Claude to publish a page. It calls the <code>publish_artifact</code> tool and hands you the link.</p>
+<p class="empty-note">Using Claude Code? Add the MCP server with <code>claude mcp add self-artifact -- self-artifact mcp</code> and ask Claude to publish a page. It calls the <code>publish_artifact</code> tool and hands you the link. Any other agent can learn the workflow from <a href="/skill.md">${esc(server)}/skill.md</a>.</p>
 </section>
 <noscript><p class="noscript">The gallery needs JavaScript.</p></noscript>
 </main>

@@ -11,6 +11,12 @@ import { rateLimited } from './auth.js';
 const ASSET_RE = /^[a-z0-9][a-z0-9._-]*\.(css|js|svg|png|ico|woff2)$/;
 const VIEWER_RE = /^\/a\/([^/]+)(\/|\/raw)?$/;
 
+// The agent guide at /skill.md: skills/self-artifact/SKILL.md (a Claude Code skill file) with its
+// example server URL replaced by this server's PUBLIC_URL. Public on purpose: instructions, no secrets.
+const AGENT_GUIDE_FILE = new URL('../../skills/self-artifact/SKILL.md', import.meta.url);
+const AGENT_GUIDE_EXAMPLE_URL = 'https://artifact.example.com';
+let agentGuideSource = null;
+
 const TITLES = {
   400: 'Bad request',
   401: 'Sign in required',
@@ -63,6 +69,23 @@ export function renderError(app, { status, message, showLogin }) {
 
 function loginRedirect(res, next) {
   redirect(res, 302, `/login?next=${encodeURIComponent(next)}`);
+}
+
+async function serveAgentGuide(app, res) {
+  if (agentGuideSource === null) {
+    try {
+      agentGuideSource = await fsp.readFile(AGENT_GUIDE_FILE, 'utf8');
+    } catch (err) {
+      if (err.code === 'ENOENT') throw notFound('The agent guide is not installed on this server.');
+      throw err;
+    }
+  }
+  const body = agentGuideSource.replaceAll(AGENT_GUIDE_EXAMPLE_URL, app.settings.publicUrl.replace(/\/+$/, ''));
+  send(res, 200, {
+    'Content-Type': 'text/plain; charset=utf-8',
+    'Access-Control-Allow-Origin': '*',
+    'X-Robots-Tag': 'noindex',
+  }, body);
 }
 
 async function serveAssetFile(app, res, name, type) {
@@ -136,6 +159,10 @@ export async function handlePage(app, req, res, ctx) {
   if (p === '/healthz') {
     if (!isGet) throw methodNotAllowed(['GET', 'HEAD']);
     return send(res, 200, { 'Content-Type': 'text/plain; charset=utf-8' }, 'ok');
+  }
+  if (p === '/skill.md') {
+    if (!isGet) throw methodNotAllowed(['GET', 'HEAD']);
+    return serveAgentGuide(app, res);
   }
   if (p.startsWith('/assets/') || p === '/favicon.ico') {
     ctx.kind = 'asset';

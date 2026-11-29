@@ -21,7 +21,7 @@ src/web/pages.js             server-side HTML render functions (signatures below
 src/web/assets/*             static UI files served at /assets/<name>
 src/cli/*.js                 CLI implementation + API client (shared with MCP)
 src/mcp/server.js            MCP stdio server
-skills/self-artifact/SKILL.md  Claude Code skill
+skills/self-artifact/SKILL.md  Claude Code skill, also served as the agent guide at /skill.md
 test/*.test.js               node:test tests (`npm test` = `node --test test/*.test.js`)
 test/helpers/*               test helpers (never named *.test.js)
 docs/SPEC.md                 this file
@@ -32,7 +32,7 @@ docs/SPEC.md                 this file
 | var | default | meaning |
 |---|---|---|
 | `ADMIN_TOKEN` | — (required, >= 24 chars) | owner secret: API bearer token, also accepted as web login secret |
-| `ADMIN_PASSWORD` | unset | optional alternative web-login secret, ≥ 16 chars (not valid as bearer token) |
+| `ADMIN_PASSWORD` | unset | optional alternative web-login secret, ≥ 12 chars (not valid as bearer token) |
 | `SESSION_SECRET` | derived from ADMIN_TOKEN | master key for session cookies and content tokens |
 | `PORT` | `8080` | listen port |
 | `HOST` | `127.0.0.1` (Docker image sets `0.0.0.0`) | listen address |
@@ -220,6 +220,7 @@ All page responses (not `/c/`) carry:
 | `GET /assets/<name>` | static file from `src/web/assets/`; name must match `/^[a-z0-9][a-z0-9._-]*\.(css|js|svg|png|ico|woff2)$/`; `Cache-Control: public, max-age=86400` |
 | `GET /favicon.ico` | serves `src/web/assets/favicon.svg` as `image/svg+xml` |
 | `GET /healthz` | `200 ok` (text/plain), not logged |
+| `GET /skill.md` | public agent guide: `skills/self-artifact/SKILL.md` with every `https://artifact.example.com` replaced by PUBLIC_URL; `text/plain; charset=utf-8`, `Access-Control-Allow-Origin: *`, `X-Robots-Tag: noindex`; 404 if the file is missing |
 
 ### Web render functions (`src/web/pages.js`)
 

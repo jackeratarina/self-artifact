@@ -341,10 +341,10 @@ describe('3. login rate limiting', () => {
     });
   });
 
-  test('ADMIN_PASSWORD must be at least 16 characters', () => {
+  test('ADMIN_PASSWORD must be at least 12 characters', () => {
     assert.throws(() => loadConfig({ ADMIN_TOKEN: TOKEN, ADMIN_PASSWORD: 'hunter2' }), /ADMIN_PASSWORD is too short/);
-    assert.throws(() => loadConfig({ ADMIN_TOKEN: TOKEN, ADMIN_PASSWORD: 'x'.repeat(15) }), /at least 16/);
-    assert.equal(loadConfig({ ADMIN_TOKEN: TOKEN, ADMIN_PASSWORD: 'x'.repeat(16) }).adminPassword, 'x'.repeat(16));
+    assert.throws(() => loadConfig({ ADMIN_TOKEN: TOKEN, ADMIN_PASSWORD: 'x'.repeat(11) }), /at least 12/);
+    assert.equal(loadConfig({ ADMIN_TOKEN: TOKEN, ADMIN_PASSWORD: 'x'.repeat(12) }).adminPassword, 'x'.repeat(12));
     assert.equal(loadConfig({ ADMIN_TOKEN: TOKEN, ADMIN_PASSWORD: '' }).adminPassword, null, 'empty = unset');
     assert.throws(() => createApp({ ...loadConfig({ ADMIN_TOKEN: TOKEN, DATA_DIR: tempDir() }), adminPassword: 'short', log: false }), /ADMIN_PASSWORD/);
   });

@@ -300,3 +300,31 @@ describe('main()', () => {
     fs.rmSync(dataDir, { recursive: true, force: true });
   });
 });
+
+describe('agent guide', () => {
+  test('GET /skill.md: public skill file with this server\'s URL filled in', async () => {
+    const s = await startTestServer({ PUBLIC_URL: 'https://sa.example.test' });
+    try {
+      const r = await s.get('/skill.md', { bearer: false });
+      assert.equal(r.status, 200);
+      assert.equal(r.headers.get('content-type'), 'text/plain; charset=utf-8');
+      assert.equal(r.headers.get('access-control-allow-origin'), '*');
+      assert.equal(r.headers.get('x-robots-tag'), 'noindex');
+      assert.equal(r.headers.get('x-content-type-options'), 'nosniff');
+      assert.match(r.text, /^---\nname: self-artifact\ndescription: \S/);
+      assert.ok(r.text.includes('\nSA=https://sa.example.test\n'), 'curl examples point at this server');
+      assert.ok(r.text.includes('https://sa.example.test/skill.md'));
+      assert.ok(!r.text.includes('artifact.example.com'), 'no example URL left');
+      const source = fs.readFileSync(new URL('../skills/self-artifact/SKILL.md', import.meta.url), 'utf8');
+      assert.equal(r.text, source.replaceAll('https://artifact.example.com', 'https://sa.example.test'));
+      const head = await s.request('HEAD', '/skill.md', { bearer: false });
+      assert.equal(head.status, 200);
+      assert.equal(head.text, '');
+      const post = await s.request('POST', '/skill.md', { bearer: false });
+      assert.equal(post.status, 405);
+      assert.equal(post.headers.get('allow'), 'GET, HEAD');
+    } finally {
+      await s.close();
+    }
+  });
+});
