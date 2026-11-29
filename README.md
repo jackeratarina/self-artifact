@@ -150,6 +150,11 @@ publish:
   them in `try/catch`. Use the page database for anything that must persist.
 - CDN scripts, `fetch()` to public APIs, forms, `alert`, downloads and `target="_blank"`
   links all work. Navigating the top window does not.
+- Links that leave the artifact open in a new tab when the page is shown in the viewer, so
+  sites that refuse to be framed (GitLab, Jira and most others) still open. To do this, the
+  server inserts a small script after `<head>` in every HTML file it serves. Stored files are
+  unchanged: the API and `self-artifact read` return them exactly as published. Links between
+  the artifact's own pages stay in the frame.
 
 ### Page database
 

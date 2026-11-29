@@ -65,8 +65,9 @@ The page is shown inside a sandboxed iframe with an opaque origin, under a slim 
 - Storage is unreliable. Cookies, `localStorage`, `sessionStorage` and IndexedDB may throw or
   be unavailable, so wrap every access in `try/catch` and make the page work without it.
   For data that must persist or be shared, use the page database (below).
-- Navigation: the page can't navigate or script the top window. Links to other sites need
-  `target="_blank" rel="noopener"`. `alert`, `confirm`, downloads, forms and popups work.
+- Navigation: the page can't navigate or script the top window. In the viewer, links that
+  leave the artifact open in a new tab automatically, and links between its own pages stay in
+  the frame. `alert`, `confirm`, downloads, forms and popups work.
 - Paths: reference your own files with **relative paths only** (`style.css`,
   `img/logo.png`), never with a leading `/`. Reserved prefix: `_sa/`.
 - External scripts and styles: CDNs work (cdnjs, jsDelivr, unpkg …). Pin exact versions,

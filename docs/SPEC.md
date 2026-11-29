@@ -138,6 +138,13 @@ a sandboxed iframe whose `src` is a capability URL:
   - `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`
   - files: `Cache-Control: private, max-age=3600` (HTML files add `no-transform`), `ETag: "<sha256>"` (304 on If-None-Match),
     `Accept-Ranges: bytes` with single-range `Range` support (206/416), HEAD supported.
+  - HTML files get the link script (`src/server/linkshim.js`) inserted after `<head …>`, else
+    after `<html …>`, else after the doctype, else at the start (after a BOM); only the first
+    64 KB are scanned. While framed, a click on an http(s) link whose URL is outside this
+    artifact's `/c/<id>/<version>/<cap>/` prefix (and has no target other than `_self`, `_top`
+    or `_parent`, and no `download`) gets `target="_blank"` and `rel` + `noopener`. ETag:
+    `"<sha256>-<LINK_SHIM_VERSION>"`; Content-Length, Range and HEAD use the served bytes. The
+    owner file API (`/api/artifacts/<id>/files/…`) returns the stored bytes.
   - `no-transform` on every HTML response (artifact files, the expired-link page, app pages and
     error pages) keeps proxies from rewriting markup: behind Cloudflare, HTML otherwise gets the
     Web Analytics beacon injected and email addresses obfuscated. Other types stay compressible.

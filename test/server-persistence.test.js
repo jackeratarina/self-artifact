@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { startTestServer, tempDir, file, viewerData } from './helpers/server-harness.js';
+import { injectLinkShim } from '../src/server/linkshim.js';
 
 test('data survives a restart on the same DATA_DIR', async () => {
   const dataDir = tempDir();
@@ -40,7 +41,7 @@ test('data survives a restart on the same DATA_DIR', async () => {
     assert.equal((await second.get(oldSrc, { bearer: false })).status, 200, 'content URLs survive restarts (same keys, same epoch)');
     const v = viewerData((await second.get(`/a/${ids.a}`, { bearer: false })).text);
     const content = await second.get(v.contentSrc, { bearer: false });
-    assert.equal(content.text, 'v2');
+    assert.equal(content.text, injectLinkShim(Buffer.from('v2')).toString(), 'stored v2 plus the link script');
 
     const db = await second.get(`/api/artifacts/${ids.a}/db/notes`);
     assert.equal(db.body.total, 2);

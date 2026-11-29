@@ -11,6 +11,7 @@ import { ID_RE, VERSION_RE } from './validate.js';
 import { verifyCap } from './tokens.js';
 import { renderRuntime } from './runtime.js';
 import { handleDbRequest } from './db.js';
+import { LINK_SHIM_VERSION, injectLinkShim } from './linkshim.js';
 
 const PREFLIGHT_HEADERS = {
   'Access-Control-Allow-Methods': 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS',
@@ -108,30 +109,51 @@ export async function streamBlob(app, req, res, meta, file, status, headers, ran
 }
 
 async function serveFile(app, req, res, meta, file) {
-  const etag = `"${file.sha256}"`;
-  const cacheControl = isHtmlType(file.type) ? HTML_FILE_CACHE : 'private, max-age=3600';
+  const html = isHtmlType(file.type);
+  // HTML gets the link script (linkshim.js), so its bytes and ETag differ from the stored file.
+  const etag = html ? `"${file.sha256}-${LINK_SHIM_VERSION}"` : `"${file.sha256}"`;
+  const cacheControl = html ? HTML_FILE_CACHE : 'private, max-age=3600';
   const cacheHeaders = { 'Cache-Control': cacheControl, ETag: etag, 'Accept-Ranges': 'bytes' };
   if (etagMatches(headerValue(req, 'if-none-match'), etag)) {
     res.writeHead(304, cacheHeaders);
     res.end();
     return;
   }
+  const body = html ? injectLinkShim(await readBlob(app, meta, file)) : null;
+  const size = body ? body.length : file.size;
   const headers = { 'Content-Type': file.type, ...cacheHeaders };
   const rangeHeader = headerValue(req, 'range');
   let range = null;
   if (rangeHeader !== undefined && ifRangeAllows(req, etag)) {
-    const r = parseRange(rangeHeader, file.size);
+    const r = parseRange(rangeHeader, size);
     if (r === 'unsatisfiable') {
-      send(res, 416, { ...cacheHeaders, 'Content-Range': `bytes */${file.size}`, 'Content-Type': 'text/plain; charset=utf-8' },
+      send(res, 416, { ...cacheHeaders, 'Content-Range': `bytes */${size}`, 'Content-Type': 'text/plain; charset=utf-8' },
         'Range not satisfiable\n');
       return;
     }
     if (r) {
       range = r;
-      headers['Content-Range'] = `bytes ${r.start}-${r.end}/${file.size}`;
+      headers['Content-Range'] = `bytes ${r.start}-${r.end}/${size}`;
     }
   }
-  await streamBlob(app, req, res, meta, file, range ? 206 : 200, headers, range);
+  const status = range ? 206 : 200;
+  if (!body) {
+    await streamBlob(app, req, res, meta, file, status, headers, range);
+    return;
+  }
+  const part = range ? body.subarray(range.start, range.end + 1) : body;
+  headers['Content-Length'] = String(part.length);
+  res.writeHead(status, headers);
+  res.end(req.method === 'HEAD' ? undefined : part);
+}
+
+async function readBlob(app, meta, file) {
+  const fh = await openBlob(app, meta, file);
+  try {
+    return await fh.readFile();
+  } finally {
+    await fh.close().catch(() => {});
+  }
 }
 
 /** Map of path → file for a version (cached per version object). */

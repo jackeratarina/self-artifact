@@ -5,12 +5,15 @@ import crypto from 'node:crypto';
 import {
   startTestServer, file, viewerData, parseContentSrc, forgeCap, CONTENT_CSP, TOKEN,
 } from './helpers/server-harness.js';
+import { injectLinkShim, LINK_SHIM, LINK_SHIM_VERSION } from '../src/server/linkshim.js';
 
 const PUBLIC = 'https://artifacts.example.com';
 let s;
 let cookie;
 const png = crypto.randomBytes(300);
 const page = '<!doctype html><title>Multi</title><link rel="stylesheet" href="style.css"><script src="js/app.js"></script>';
+/** What the server sends for an HTML file: the stored bytes plus the link script. */
+const served = (html) => injectLinkShim(Buffer.from(html)).toString();
 
 before(async () => {
   s = await startTestServer({ PUBLIC_URL: PUBLIC });
@@ -121,7 +124,7 @@ describe('viewer page access', () => {
     assert.match(c.cap, /^\d+\.v\./);
     const content = await s.get(d.contentSrc, { bearer: false });
     assert.equal(content.status, 200);
-    assert.equal(content.text, page);
+    assert.equal(content.text, served(page));
   });
 
   test('unknown ids: non-owner → login redirect, owner → 404; malformed → 404; trailing slash → 301', async () => {
@@ -149,7 +152,7 @@ describe('viewer page access', () => {
     assert.equal(c.path, 'my%20page.html');
     assert.match(c.cap, /\.o\./);
     const content = await s.get(loc, { bearer: false });
-    assert.equal(content.text, '<p>spaces</p>');
+    assert.equal(content.text, served('<p>spaces</p>'));
 
     await s.update(a.id, { files: [file('my page.html', '<p>v2</p>')] });
     r = await s.get(`/a/${a.id}/raw?v=1`);
@@ -188,7 +191,7 @@ describe('content serving', () => {
     for (const [p, body, type] of expected) {
       const r = await s.get(prefix + p, { bearer: false });
       assert.equal(r.status, 200, p);
-      assert.equal(r.text, body, p);
+      assert.equal(r.text, type.startsWith('text/html') ? served(body) : body, p);
       assert.equal(r.headers.get('content-type'), type, p);
       expectContentHeaders(r, p);
     }
@@ -203,9 +206,9 @@ describe('content serving', () => {
   test('directory index, bare capability redirect, exact matching', async () => {
     let r = await s.get(prefix, { bearer: false });
     assert.equal(r.status, 200);
-    assert.equal(r.text, page);
+    assert.equal(r.text, served(page));
     r = await s.get(`${prefix}sub/`, { bearer: false });
-    assert.equal(r.text, '<p>sub</p>');
+    assert.equal(r.text, served('<p>sub</p>'));
     r = await s.get(prefix.slice(0, -1), { bearer: false });
     assert.equal(r.status, 301);
     assert.equal(r.headers.get('location'), prefix);
@@ -437,11 +440,62 @@ describe('CONTENT_URL', () => {
       assert.ok(raw.headers.get('location').startsWith('https://usercontent.example.net/c/'));
       const local = parseContentSrc(d.contentSrc);
       const content = await other.get(local.prefix + 'index.html', { bearer: false });
-      assert.equal(content.text, 'x');
+      assert.equal(content.text, served('x'));
       const expired = await other.get(`/c/${id}/1/garbage/index.html`, { bearer: false });
       assert.match(expired.text, new RegExp(`href="${PUBLIC}/a/${id}"`));
     } finally {
       await other.stop();
     }
+  });
+});
+
+describe('link script in served HTML', () => {
+  let a;
+  let prefix;
+  const html = '<!doctype html><html lang="vi"><head><meta charset="utf-8"><title>Links</title></head>' +
+    '<body><a href="https://jira.example/browse/X-1">Jira</a></body></html>';
+  before(async () => {
+    a = await publish({}, [file('index.html', html), file('style.css', 'a{}')]);
+    prefix = parseContentSrc((await view(a.id)).data.contentSrc).prefix;
+  });
+
+  test('inserted right after <head>; stored bytes, ETag and non-HTML files are otherwise untouched', async () => {
+    const r = await s.get(`${prefix}index.html`, { bearer: false });
+    assert.equal(r.status, 200);
+    const at = html.indexOf('<head>') + '<head>'.length;
+    assert.equal(r.text, html.slice(0, at) + LINK_SHIM.toString() + html.slice(at));
+    assert.equal(r.headers.get('content-length'), String(Buffer.byteLength(html) + LINK_SHIM.length));
+    const sha = a.versions[0].files.find((f) => f.path === 'index.html').sha256;
+    assert.equal(r.headers.get('etag'), `"${sha}-${LINK_SHIM_VERSION}"`);
+    expectContentHeaders(r);
+    const css = await s.get(`${prefix}style.css`, { bearer: false });
+    assert.equal(css.text, 'a{}');
+    // The owner API and the CLI's `read` get the file exactly as published.
+    const raw = await s.get(`/api/artifacts/${a.id}/files/index.html`);
+    assert.equal(raw.status, 200);
+    assert.equal(raw.text, html);
+  });
+
+  test('304, HEAD and Range work on the served bytes', async () => {
+    const full = served(html);
+    const first = await s.get(`${prefix}index.html`, { bearer: false });
+    const etag = first.headers.get('etag');
+    let r = await s.get(`${prefix}index.html`, { bearer: false, headers: { 'if-none-match': etag } });
+    assert.equal(r.status, 304);
+    r = await s.get(`${prefix}index.html`, { bearer: false, headers: { 'if-none-match': `"${a.versions[0].files.find((f) => f.path === 'index.html').sha256}"` } });
+    assert.equal(r.status, 200, 'the stored file\'s ETag no longer matches');
+    r = await s.request('HEAD', `${prefix}index.html`, { bearer: false });
+    assert.equal(r.status, 200);
+    assert.equal(r.text, '');
+    assert.equal(r.headers.get('content-length'), String(Buffer.byteLength(full)));
+    r = await s.get(`${prefix}index.html`, { bearer: false, headers: { range: 'bytes=0-14' } });
+    assert.equal(r.status, 206);
+    assert.equal(r.text, full.slice(0, 15));
+    assert.equal(r.headers.get('content-range'), `bytes 0-14/${Buffer.byteLength(full)}`);
+    r = await s.get(`${prefix}index.html`, { bearer: false, headers: { range: 'bytes=-6', 'if-range': etag } });
+    assert.equal(r.status, 206);
+    assert.equal(r.text, '</html>'.slice(1));
+    r = await s.get(`${prefix}index.html`, { bearer: false, headers: { range: `bytes=${Buffer.byteLength(full)}-` } });
+    assert.equal(r.status, 416);
   });
 });
