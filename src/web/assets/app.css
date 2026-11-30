@@ -329,6 +329,18 @@ code {
   text-transform: uppercase;
 }
 .panel-actions { display: flex; flex-wrap: wrap; gap: var(--s2); margin-top: var(--s5); }
+.lock-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  margin-bottom: var(--s3);
+  border-radius: var(--radius);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.lock-mark .i { width: 20px; height: 20px; }
 .visually-username { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
 
 @media (max-width: 480px) {
@@ -779,6 +791,13 @@ html.viewer-root, .viewer { height: 100%; }
 .share-link { display: flex; gap: var(--s2); margin-top: var(--s2); }
 .share-link .input { flex: 1; min-width: 0; color: var(--muted); font-family: var(--mono); font-size: 12px; }
 .share-hint { margin-top: var(--s3); color: var(--muted); font-size: 12px; line-height: 1.5; }
+.pc-box { margin-top: 6px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius); }
+.pc-row { display: flex; align-items: center; gap: var(--s3); }
+.pc-row .vis-txt { flex: 1; }
+.pc-box.is-on .pc-ico { background: var(--accent-soft); color: var(--accent-ink); }
+.pc-actions { display: flex; flex: none; gap: 4px; }
+.pc-form { display: flex; gap: 6px; margin-top: var(--s3); }
+.pc-form .input { flex: 1; min-width: 0; }
 
 /* ----------------------------------------------------------- dialog */
 

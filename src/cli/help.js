@@ -30,8 +30,13 @@ Manage
                                          print a file (default: the entry) to stdout,
                                          or download all files of the version into DIR
                                          (--force: replace files that already exist)
-  share <id|url> [--private]             anyone with the link can view (--private: owner only)
+  share <id|url> [--private] [--passcode CODE | --no-passcode]
+                                         anyone with the link can view (--private: owner
+                                         only); with a passcode, link viewers must enter it
+                                         (--passcode - prompts for it or reads stdin, which
+                                         keeps it out of shell history)
   edit <id|url> [--title T] [--description D] [--icon I] [--db | --no-db]
+                [--passcode CODE | --no-passcode]
   delete <id|url> [--yes]                delete (asks for confirmation on a terminal)
   open <id|url>                          print the URL and open it in the browser
 
@@ -56,6 +61,7 @@ Examples
   self-artifact publish report.html --file style.css=./style.css --file img/logo.png=./logo.png
   self-artifact publish ./site --link --title "Launch plan"
   self-artifact share https://artifacts.example.com/a/k3m9x0q2w8e7r6t5y4u3i2o1
+  self-artifact share k3m9x0q2w8e7r6t5y4u3i2o1 --passcode -
   self-artifact read k3m9x0q2w8e7r6t5y4u3i2o1 --out ./copy
   self-artifact db k3m9x0q2w8e7r6t5y4u3i2o1 add votes '{"choice":"blue"}'
   claude mcp add self-artifact -- self-artifact mcp
@@ -149,14 +155,40 @@ refused, and DIR must not be a hidden, system or config directory.
   --out DIR     directory to download into (created if needed)
   --force       replace files that already exist in DIR (default: refuse, write nothing)
 `,
-  share: `Usage: self-artifact share <id|url> [--private]
+  share: `Usage: self-artifact share <id|url> [--private] [--passcode CODE | --no-passcode]
 
 Make the artifact viewable by anyone with the link, or with --private make it owner-only
 again (links shared earlier stop working).
+
+  --private          owner-only again
+  --passcode CODE    everyone but you must also enter CODE (6 to 128 characters) on the
+                     page before they see it; on a private artifact it applies once it is
+                     shared. The passcode can't be shown again: send it separately from
+                     the link.
+  --passcode -       read the passcode from stdin, or on a terminal prompt for it twice
+                     without echo. Prefer this: command-line arguments can end up in
+                     shell history.
+  --no-passcode      remove the passcode
+  --json             print the updated artifact as JSON
+
+Examples
+  self-artifact share k3m9x0q2w8e7r6t5y4u3i2o1 --passcode -
+  printf '%s\\n' "$CODE" | self-artifact share k3m9x0q2w8e7r6t5y4u3i2o1 --passcode -
+  self-artifact share k3m9x0q2w8e7r6t5y4u3i2o1 --no-passcode
 `,
   edit: `Usage: self-artifact edit <id|url> [--title T] [--description D] [--icon I] [--db | --no-db]
+                          [--passcode CODE | --no-passcode]
 
 Change metadata without publishing a new version. An empty value (--title "") clears it.
+
+  --title T, --description D, --icon I
+  --db | --no-db     turn the page database on or off
+  --passcode CODE    link viewers must enter CODE (6 to 128 characters) before they see the
+                     artifact; you never need it. --passcode - reads it from stdin or prompts
+                     twice without echo (preferred: command-line arguments can end up in
+                     shell history). It can't be shown again.
+  --no-passcode      remove the passcode (an empty --passcode "" is refused)
+  --json             print the updated artifact as JSON
 `,
   delete: `Usage: self-artifact delete <id|url> [--yes]
 

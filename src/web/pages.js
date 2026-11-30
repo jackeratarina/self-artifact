@@ -8,7 +8,7 @@ const IFRAME_SANDBOX = 'allow-scripts allow-forms allow-popups allow-popups-to-e
 const IFRAME_ALLOW = 'fullscreen; clipboard-write; autoplay; picture-in-picture';
 const TINTS = 6;
 const TINT_SOLID = ['#b4532f', '#a16207', '#4d7c0f', '#0f766e', '#2f56c9', '#7e3bc4'];
-const CLIENT_ICONS = ['link', 'lock', 'globe', 'check', 'copy'];
+const CLIENT_ICONS = ['link', 'lock', 'globe', 'check', 'copy', 'key'];
 
 // ------------------------------------------------------------------ escaping
 
@@ -126,6 +126,7 @@ const UI_ICONS = {
   search: '<circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/>',
   logout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="m16 17 5-5-5-5"/><path d="M21 12H9"/>',
   history: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/>',
+  key: '<path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/>',
 };
 
 function uiIcon(name, extraClass) {
@@ -242,6 +243,42 @@ ${showLogin ? '<a class="btn btn-primary" href="/login">Sign in</a>\n' : ''}<a c
   });
 }
 
+// ----------------------------------------------------------------- passcode
+
+/**
+ * The form a link viewer sees instead of a passcode-protected artifact. It names nothing about
+ * the artifact; `preview.image` is the generic "protected" card. Works without JavaScript:
+ * a plain form POST to `action` (the page's own path).
+ */
+export function renderPasscodePage({ assetVersion, action, error, loginUrl, shareUrl, preview } = {}) {
+  const title = 'Protected artifact';
+  const description = 'Ask the person who shared it for the passcode.';
+  const body = `<main class="center-page">
+<div class="panel">
+<div class="brand">${MARK}<span>${PRODUCT}</span></div>
+<span class="lock-mark" aria-hidden="true">${uiIcon('lock')}</span>
+<h1 class="panel-title">This artifact is protected</h1>
+<p class="panel-sub">Enter the passcode to view it. If you don't have it, ask the person who shared the link.</p>
+<form class="panel-form" id="passcode-form" method="post" action="${esc(localPath(action))}">
+<div class="field">
+<label class="label" for="passcode">Passcode</label>
+<input class="input" id="passcode" name="passcode" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" required autofocus aria-describedby="passcode-error"${error ? ' aria-invalid="true"' : ''}>
+</div>
+<p class="form-error" id="passcode-error" role="alert"${error ? '' : ' hidden'}>${esc(error)}</p>
+<button class="btn btn-primary btn-block" type="submit">Open</button>
+</form>
+<p class="panel-hint">Is this your artifact? <a href="${esc(localPath(loginUrl))}">Sign in</a> to open it without the passcode.</p>
+</div>
+</main>`;
+  return documentHtml({
+    title: `Passcode required · ${PRODUCT}`,
+    assetVersion,
+    bodyClass: 'passcode-page',
+    head: previewMeta({ title, description, preview, url: shareUrl }),
+    body,
+  });
+}
+
 // ------------------------------------------------------------------ gallery
 
 function commandHtml(text) {
@@ -305,10 +342,46 @@ ${iconTemplate()}`;
 function visibilityOption(value, name, desc, icon, checked) {
   return `<label class="vis-opt"><input type="radio" name="visibility" value="${value}"${checked ? ' checked' : ''}>` +
     `<span class="vis-ico">${uiIcon(icon)}</span>` +
-    `<span class="vis-txt"><span class="vis-name">${esc(name)}</span><span class="vis-desc">${esc(desc)}</span></span></label>`;
+    `<span class="vis-txt"><span class="vis-name">${esc(name)}</span><span class="vis-desc" id="vis-desc-${value}">${esc(desc)}</span></span></label>`;
 }
 
-function ownerBar({ id, title, tile, current, latest, versions, shared, rawUrl, shareUrl }) {
+// Share texts; assets/viewer.js keeps the same wording when sharing or the passcode change.
+export function shareTexts(shared, passcode) {
+  return {
+    button: shared ? (passcode ? 'Anyone with the link and the passcode can view' : 'Anyone with the link can view') : 'Private — only you',
+    icon: shared ? (passcode ? 'key' : 'globe') : 'lock',
+    linkDesc: passcode ? 'Can view the latest version after entering the passcode' : 'Can view the latest version, no sign-in needed',
+    passcode: passcode ? (shared ? 'On: viewers must enter it' : 'On: needed once you share the link') : 'Off',
+    hint: shared
+      ? (passcode
+        ? 'Anyone with the link and the passcode can view the latest version. Send the passcode separately from the link. To shut out people who know it, change it or switch back to Private.'
+        : 'Anyone with the link can view the latest version. Switch back to Private to revoke access.')
+      : (passcode
+        ? 'Only you can open this link. Once you share it, viewers will need the passcode.'
+        : 'Only you can open this link. Others are asked to sign in.'),
+  };
+}
+
+function passcodeBox(passcode, texts) {
+  return `<div class="pc-box${passcode ? ' is-on' : ''}" id="pc-box">
+<div class="pc-row">
+<span class="vis-ico pc-ico">${uiIcon('key')}</span>
+<span class="vis-txt"><span class="vis-name">Passcode</span><span class="vis-desc" id="pc-desc">${esc(texts.passcode)}</span></span>
+<span class="pc-actions">
+<button class="btn btn-sm" id="pc-set" type="button">${passcode ? 'Change' : 'Set'}</button>
+<button class="btn btn-ghost btn-sm" id="pc-remove" type="button"${passcode ? '' : ' hidden'}>Remove</button>
+</span>
+</div>
+<form class="pc-form" id="pc-form" hidden novalidate>
+<label class="sr-only" for="pc-input">New passcode</label>
+<input class="input input-sm" id="pc-input" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="New passcode" enterkeyhint="done">
+<button class="btn btn-primary btn-sm" id="pc-save" type="submit">Save</button>
+<button class="btn btn-ghost btn-sm" id="pc-cancel" type="button">Cancel</button>
+</form>
+</div>`;
+}
+
+function ownerBar({ id, title, tile, current, latest, versions, shared, passcode, rawUrl, shareUrl }) {
   const base = `/a/${encodeURIComponent(id)}`;
   const items = versions
     .map((v) => ({ ...v, n: toInt(v && v.version) }))
@@ -318,10 +391,7 @@ function ownerBar({ id, title, tile, current, latest, versions, shared, rawUrl, 
       `${uiIcon('check', 'vi-check')}<span class="vi-num">v${v.n}</span><span class="vi-label">${esc(v.label || '')}</span>` +
       `${v.n === latest ? '<span class="vi-tag">Latest</span>' : ''}${timeHtml(v.createdAt, 'vi-time')}</a>`)
     .join('\n');
-  const shareTitle = shared ? 'Anyone with the link can view' : 'Private — only you';
-  const hint = shared
-    ? 'Anyone with the link can view the latest version. Switch back to Private to revoke access.'
-    : 'Only you can open this link. Others are asked to sign in.';
+  const texts = shareTexts(shared, passcode);
   return `<header class="vbar">
 <a class="icon-btn vbar-back" href="/" aria-label="All artifacts" title="All artifacts">${uiIcon('back')}</a>
 <div class="vbar-title">
@@ -338,20 +408,21 @@ ${items}
 </div>
 </div>
 <div class="pop-wrap">
-<button class="btn btn-primary btn-sm share-btn${shared ? ' is-shared' : ''}" id="share-btn" type="button" aria-haspopup="dialog" aria-controls="share-pop" title="${esc(shareTitle)}"><span class="share-icon">${uiIcon(shared ? 'globe' : 'lock')}</span><span class="btn-text">Share</span></button>
+<button class="btn btn-primary btn-sm share-btn${shared ? ' is-shared' : ''}" id="share-btn" type="button" aria-haspopup="dialog" aria-controls="share-pop" title="${esc(texts.button)}"><span class="share-icon">${uiIcon(texts.icon)}</span><span class="btn-text">Share</span></button>
 <div class="popover share-pop" id="share-pop" role="dialog" aria-labelledby="share-title" hidden>
 <p class="pop-title" id="share-title">Share</p>
 <fieldset class="vis-group">
 <legend class="sr-only">Who can view this artifact</legend>
 ${visibilityOption('private', 'Private', 'Only you', 'lock', !shared)}
-${visibilityOption('link', 'Anyone with the link', 'Can view the latest version, no sign-in needed', 'globe', shared)}
+${visibilityOption('link', 'Anyone with the link', texts.linkDesc, 'globe', shared)}
 </fieldset>
+${passcodeBox(passcode, texts)}
 <p class="share-status" id="share-status" role="status" aria-live="polite"></p>
 <div class="share-link">
 <input class="input input-sm" id="share-url" type="text" readonly value="${esc(shareUrl)}" aria-label="Share link">
 <button class="btn btn-sm copy-btn" id="copy-link" type="button"><span class="copy-icon">${uiIcon('copy')}</span><span class="btn-text">Copy link</span></button>
 </div>
-<p class="share-hint" id="share-hint">${esc(hint)}</p>
+<p class="share-hint" id="share-hint">${esc(texts.hint)}</p>
 </div>
 </div>
 <a class="btn btn-ghost btn-sm hide-narrow" href="${esc(rawUrl)}" target="_blank" rel="noopener">${uiIcon('external')}<span>Open full page</span></a>
@@ -438,13 +509,14 @@ export function renderViewerPage({ assetVersion, data } = {}) {
   const latest = toInt(a.latest) || 1;
   const current = toInt(d.version && d.version.version) || latest;
   const shared = a.visibility === 'link';
+  const passcode = a.hasPasscode === true;
   const rawUrl = safeUrl(d.rawUrl, `/a/${encodeURIComponent(id)}/raw`);
   const contentSrc = safeUrl(d.contentSrc, 'about:blank');
   const tile = tileHtml({ ...a, title }, 'sm', 'title-tile');
 
   const bar = isOwner
     ? ownerBar({
-      id, title, tile, current, latest, shared, rawUrl,
+      id, title, tile, current, latest, shared, passcode, rawUrl,
       versions: Array.isArray(d.versions) ? d.versions : [],
       shareUrl: String(d.shareUrl ?? ''),
     })

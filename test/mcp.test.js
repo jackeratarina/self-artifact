@@ -154,6 +154,7 @@ test('initialize echoes date-like protocol versions; notifications get no respon
   assert.deepEqual(init.result.capabilities, { tools: { listChanged: false } });
   assert.match(init.result.instructions, /publish_artifact/);
   assert.match(init.result.instructions, /self-hosted artifact server/);
+  assert.match(init.result.instructions, /passcode can protect a shared link/);
 
   mcp.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
   mcp.send({ jsonrpc: '2.0', method: 'notifications/something-else', params: {} });
@@ -206,6 +207,13 @@ test('tools/list returns the six tools with complete input schemas', async () =>
     'subscribe', '<title>', 'dark', 'phone']) {
     assert.ok(guide.includes(phrase), `publish_artifact description mentions ${phrase}`);
   }
+  const passcode = byName.update_artifact.inputSchema.properties.passcode;
+  assert.equal(passcode.type, 'string');
+  assert.equal(passcode.maxLength, undefined, 'the server counts code points; the schema would count UTF-16 units');
+  for (const phrase of ['6-128 characters', '"" removes it', 'owner never needs it', 'cannot be read back', 'separately from the link']) {
+    assert.ok(passcode.description.includes(phrase), `update_artifact.passcode mentions ${phrase}`);
+  }
+  assert.match(byName.update_artifact.description, /passcode/);
   await mcp.finish();
 });
 
@@ -347,7 +355,7 @@ test('list_artifacts, read_artifact, update_artifact and delete_artifact', async
   assert.deepEqual(fake.find('PATCH', `/api/artifacts/${id}`).at(-1).body, { title: 'Shared page', visibility: 'link', capabilities: { db: true } });
   const nothing = await mcp.call('update_artifact', { url });
   assert.equal(nothing.isError, true);
-  assert.match(textOf(nothing), /nothing to update/);
+  assert.match(textOf(nothing), /nothing to update: pass at least one of title, description, icon, visibility, db or passcode/);
 
   const del = await mcp.call('delete_artifact', { url });
   assert.equal(del.isError, undefined);
@@ -359,6 +367,80 @@ test('list_artifacts, read_artifact, update_artifact and delete_artifact', async
   assert.equal(again.isError, true);
   assert.match(textOf(again), /^Error 404 \(not_found\): artifact [a-z0-9]{24} not found/);
   await mcp.finish();
+});
+
+test('update_artifact sets and removes a passcode, which no result ever contains', async () => {
+  const config = loggedIn();
+  const mcp = new Mcp({ config });
+  await mcp.initialize();
+  const file = write('mcppass/page.html', '<title>Guarded</title>');
+  const pub = await mcp.call('publish_artifact', { file_path: file });
+  const { id, url } = pub.structuredContent;
+  const CODE = 'blue-otter-1234';
+  const lastPatch = () => fake.find('PATCH', `/api/artifacts/${id}`).at(-1).body;
+
+  const set = await mcp.call('update_artifact', { url, visibility: 'link', passcode: CODE });
+  assert.equal(set.isError, undefined, textOf(set));
+  assert.match(textOf(set), /^Visibility: link — anyone with the URL and the passcode can view it$/m);
+  assert.match(textOf(set), /^Passcode: on\. It cannot be read back: tell the user the passcode you set and suggest sending it separately from the link\.$/m);
+  assert.deepEqual(lastPatch(), { visibility: 'link', passcode: CODE });
+  assert.equal(fake.artifacts.get(id).passcode, CODE);
+  assert.deepEqual(Object.keys(set.structuredContent), ['id', 'title', 'url', 'visibility', 'latest', 'versionCount', 'db', 'hasPasscode', 'updatedAt']);
+  assert.equal(set.structuredContent.hasPasscode, true);
+
+  const list = await mcp.call('list_artifacts', { query: 'Guarded' });
+  assert.ok(textOf(list).includes(`- "Guarded" — ${url} · link+passcode · v1 · updated `), textOf(list));
+  assert.equal(list.structuredContent.artifacts[0].hasPasscode, true);
+  assert.match(textOf(await mcp.call('read_artifact', { url })), new RegExp(`^id ${id} · link · database off · passcode on · 1 version `, 'm'));
+  const repub = await mcp.call('publish_artifact', { file_path: file });
+  assert.match(textOf(repub), /^Visibility: link — anyone with the URL and the passcode can view it$/m);
+
+  // Made private, it keeps the passcode, which applies once shared again.
+  const priv = await mcp.call('update_artifact', { url, visibility: 'private' });
+  assert.match(textOf(priv), /^Visibility: private — only the owner can open it; update_artifact with visibility "link" shares it with anyone who has the URL and the passcode$/m);
+  assert.match(textOf(priv), /^Passcode: on \(it applies once the artifact is shared with visibility "link"\)$/m);
+  assert.deepEqual(lastPatch(), { visibility: 'private' });
+  const privList = textOf(await mcp.call('list_artifacts', { query: 'Guarded' }));
+  assert.match(privList, / · private · v2 · updated \S+ · passcode$/m);
+
+  // A passcode alone is something to update; "" removes it.
+  const removed = await mcp.call('update_artifact', { url, passcode: '' });
+  assert.equal(removed.isError, undefined, textOf(removed));
+  assert.deepEqual(lastPatch(), { passcode: null });
+  assert.match(textOf(removed), /^Passcode: off$/m);
+  assert.equal(removed.structuredContent.hasPasscode, false);
+  assert.equal(fake.artifacts.get(id).passcode, null);
+  assert.match(textOf(await mcp.call('read_artifact', { url })), / · database off · passcode off · /);
+
+  // The server checks the passcode: its 400 comes back as a tool error. Other types never reach it.
+  for (const bad of ['abc', '   ', 'x'.repeat(129)]) {
+    const res = await mcp.call('update_artifact', { url, passcode: bad });
+    assert.equal(res.isError, true, bad);
+    assert.match(textOf(res), /^Error 400 \(bad_request\): passcode must be 6 to 128 characters/);
+  }
+  assert.equal(fake.artifacts.get(id).passcode, null);
+  const since = fake.requests.length;
+  const wrongType = await mcp.call('update_artifact', { url, passcode: 1234 });
+  assert.equal(wrongType.isError, true);
+  assert.match(textOf(wrongType), /"passcode" must be a string/);
+  assert.equal(requestsSince(since).length, 0);
+
+  // Older servers don't report hasPasscode: no passcode line at all.
+  fake.setDetailHook((d) => {
+    const { hasPasscode: _, ...rest } = d;
+    return rest;
+  });
+  try {
+    const old = await mcp.call('update_artifact', { url, icon: 'lock' });
+    assert.equal(old.isError, undefined, textOf(old));
+    assert.doesNotMatch(textOf(old), /passcode/i);
+    assert.equal(old.structuredContent.hasPasscode, false);
+    assert.doesNotMatch(textOf(await mcp.call('read_artifact', { url })), /passcode/i);
+  } finally {
+    fake.setDetailHook(null);
+  }
+  await mcp.finish();
+  assert.equal(mcp.stdout.includes(CODE), false, 'the passcode never appears in tool results');
 });
 
 test('artifact_data reads and writes the page database', async () => {

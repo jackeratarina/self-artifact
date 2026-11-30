@@ -54,6 +54,15 @@ export class RateLimiter {
     while (this.hits.size > this.maxKeys) this.hits.delete(this.hits.keys().next().value);
   }
 
+  /** Take back one failure recorded at time `t` (an attempt that turned out to succeed). */
+  forgive(key, t) {
+    const list = this.hits.get(key);
+    if (!list) return;
+    const i = list.lastIndexOf(t);
+    if (i !== -1) list.splice(i, 1);
+    if (list.length === 0) this.hits.delete(key);
+  }
+
   sweep(now = Date.now()) {
     for (const key of [...this.hits.keys()]) this.recent(key, now);
   }

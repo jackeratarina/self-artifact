@@ -174,6 +174,35 @@ function fillShape(canvas, points, color, alpha = 1) {
 
 const darken = (c, f) => c.map((v) => Math.round(v * f));
 
+/** A padlock centred in the tile at (x, y) of size `tile` (used for passcode-protected cards). */
+function drawLock(canvas, x, y, tile, color, hole) {
+  const cx = x + tile / 2;
+  const bodyW = 44;
+  const bodyH = 34;
+  const bodyTop = y + 46;
+  const arcY = y + 36;
+  const outer = 15;
+  const inner = 9;
+  const legEnd = bodyTop + 4;
+  const steps = 24;
+  // Shackle: one U-shaped polygon (outer arc over the top, back along the inner arc).
+  const shackle = [[cx - outer, legEnd], [cx - outer, arcY]];
+  for (let i = 1; i < steps; i++) {
+    const a = Math.PI + (Math.PI * i) / steps;
+    shackle.push([cx + outer * Math.cos(a), arcY + outer * Math.sin(a)]);
+  }
+  shackle.push([cx + outer, arcY], [cx + outer, legEnd], [cx + inner, legEnd], [cx + inner, arcY]);
+  for (let i = steps - 1; i > 0; i--) {
+    const a = Math.PI + (Math.PI * i) / steps;
+    shackle.push([cx + inner * Math.cos(a), arcY + inner * Math.sin(a)]);
+  }
+  shackle.push([cx - inner, arcY], [cx - inner, legEnd]);
+  fillShape(canvas, shackle, color);
+  fillShape(canvas, roundedRect(cx - bodyW / 2, bodyTop, bodyW, bodyH, 6), color);
+  fillShape(canvas, circle(cx, bodyTop + 14, 4.5, 32), hole);
+  fillShape(canvas, roundedRect(cx - 2, bodyTop + 15, 4, 10, 1.5, 4), hole);
+}
+
 /**
  * @param {object} card
  * @param {string} card.title
@@ -182,9 +211,10 @@ const darken = (c, f) => c.map((v) => Math.round(v * f));
  * @param {string} [card.host]      e.g. "artifact.example.com"
  * @param {number} [card.tint]      0..5, the gallery tile tint
  * @param {string} [card.initial]   letter for the tile
+ * @param {boolean} [card.lock]     draw a padlock in the tile instead of the letter
  * @returns {Buffer} PNG
  */
-export function renderCard({ title, description = '', details = '', host = '', tint = 0, initial = '' } = {}) {
+export function renderCard({ title, description = '', details = '', host = '', tint = 0, initial = '', lock = false } = {}) {
   const f = loadFonts();
   const t = TINTS[((tint % TINTS.length) + TINTS.length) % TINTS.length];
   const canvas = new Canvas(CARD_WIDTH, CARD_HEIGHT);
@@ -195,14 +225,18 @@ export function renderCard({ title, description = '', details = '', host = '', t
   // Tile with the initial, brand and host.
   const tile = 96;
   fillShape(canvas, roundedRect(MARGIN, MARGIN - 8, tile, tile, 24), t.bg);
-  const letter = cleanText(initial).slice(0, 2) || '?';
-  const letterSize = 54;
-  const lw = width(f.bold, letter, letterSize);
-  const gid = f.bold.glyphId(letter.codePointAt(0));
-  const box = gid ? f.bold.bbox(gid) : null;
-  const scale = letterSize / f.bold.unitsPerEm;
-  const mid = box ? ((box.yMax + box.yMin) / 2) * scale : letterSize * 0.36;
-  drawLine(canvas, f.bold, letter, letterSize, MARGIN + (tile - lw) / 2, MARGIN - 8 + tile / 2 + mid, t.fg);
+  if (lock) {
+    drawLock(canvas, MARGIN, MARGIN - 8, tile, t.fg, t.bg);
+  } else {
+    const letter = cleanText(initial).slice(0, 2) || '?';
+    const letterSize = 54;
+    const lw = width(f.bold, letter, letterSize);
+    const gid = f.bold.glyphId(letter.codePointAt(0));
+    const box = gid ? f.bold.bbox(gid) : null;
+    const scale = letterSize / f.bold.unitsPerEm;
+    const mid = box ? ((box.yMax + box.yMin) / 2) * scale : letterSize * 0.36;
+    drawLine(canvas, f.bold, letter, letterSize, MARGIN + (tile - lw) / 2, MARGIN - 8 + tile / 2 + mid, t.fg);
+  }
   const textX = MARGIN + tile + 28;
   drawLine(canvas, f.medium, 'self-artifact', 32, textX, MARGIN + 30, WHITE, 0.92);
   if (host) drawLine(canvas, f.regular, cleanText(host), 26, textX, MARGIN + 72, WHITE, 0.68);

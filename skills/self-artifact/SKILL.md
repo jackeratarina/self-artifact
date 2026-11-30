@@ -1,6 +1,6 @@
 ---
 name: self-artifact
-description: Publish an HTML page, report, dashboard, chart, tool or small web app to the user's own self-hosted artifact server (self-artifact) and hand back a private, shareable URL. Use when the user asks to publish, host, share or deploy a page "as a self-artifact", "on my artifact server", "self-hosted", or wants a link to open on another device; also to update, share, unshare, list, read or delete those artifacts, or to read and write a page's shared data.
+description: Publish an HTML page, report, dashboard, chart, tool or small web app to the user's own self-hosted artifact server (self-artifact) and hand back a private, shareable URL. Use when the user asks to publish, host, share or deploy a page "as a self-artifact", "on my artifact server", "self-hosted", or wants a link to open on another device; also to update, share (optionally with a passcode), unshare, list, read or delete those artifacts, or to read and write a page's shared data.
 ---
 
 # self-artifact
@@ -55,6 +55,15 @@ the token in `SELF_ARTIFACT_TOKEN` in your environment. The token is the server'
    owner-only again, and old raw links stop working. Don't share pages that contain secrets or
    personal data unless the user asks you to. Deleting can't be undone, so only delete when
    the user asks.
+6. **Passcode.** When the user wants a shared link protected, set a passcode (6–128
+   characters) in the same call that shares it, so the page is never shared without it: MCP
+   `update_artifact { url, visibility: "link", passcode }` (publish privately first), CLI
+   `printf '%s\n' "$CODE" | self-artifact share <url> --passcode -`, HTTP
+   `PATCH {"visibility": "link", "passcode": "…"}`. Everyone except the owner must then enter it
+   before seeing anything. If the user didn't choose one, generate a random one of at least 8
+   characters. It can't be read back later, so give it to the user in your reply and suggest they
+   send it separately from the link. `""` (MCP), `--no-passcode` (CLI) or `{"passcode": null}`
+   (HTTP) removes it.
 
 ## Page contract
 
@@ -116,7 +125,7 @@ self-artifact publish ./dist                  # directory with index.html (repla
 self-artifact list [-q text]                  # newest first
 self-artifact info <url|id>                   # metadata and versions
 self-artifact read <url|id> [--version N] [--out DIR [--force]]
-self-artifact share <url|id> [--private]
+self-artifact share <url|id> [--private] [--passcode - | --no-passcode]   # passcode from stdin
 self-artifact edit <url|id> --title "New name"
 self-artifact delete <url|id> --yes
 self-artifact db <url|id> list todos          # also get/set/update/add/delete/collections
@@ -178,6 +187,7 @@ Requests with a JSON body need `-H 'Content-Type: application/json'`. `$ID` is t
 | List, newest first | `GET /api/artifacts?q=<text>&limit=100` |
 | Details and versions | `GET /api/artifacts/$ID` |
 | Share by link, or make private | `PATCH /api/artifacts/$ID` with `{"visibility": "link"}` or `{"visibility": "private"}` |
+| Share with a passcode | `PATCH /api/artifacts/$ID` with `{"visibility": "link", "passcode": "…"}`; `{"passcode": null}` removes it. Responses only say `"hasPasscode": true` |
 | Rename or describe | `PATCH /api/artifacts/$ID` with `{"title": "…", "description": "…"}` |
 | Turn on the page database | `PATCH /api/artifacts/$ID` with `{"capabilities": {"db": true}}` |
 | Download a published file | `GET /api/artifacts/$ID/files/<path>?version=<n>` |

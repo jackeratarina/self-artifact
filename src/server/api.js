@@ -17,6 +17,7 @@ export function summary(settings, meta) {
     description: meta.description,
     icon: meta.icon,
     visibility: meta.visibility,
+    hasPasscode: Boolean(meta.passcode), // the passcode and its hash are never sent
     capabilities: { ...meta.capabilities },
     createdAt: meta.createdAt,
     updatedAt: meta.updatedAt,

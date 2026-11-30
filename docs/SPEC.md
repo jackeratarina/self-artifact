@@ -4,7 +4,8 @@ self-artifact is a self-hosted version of the "Claude artifact" workflow: an age
 person) writes an HTML page locally, publishes it with one command or tool call, and gets a
 private URL on the owner's own server. Re-publishing the same file updates the same URL
 (new version). Artifacts are private by default and can be shared with anyone who has the
-link. Pages can optionally keep a small shared database (the `db` capability).
+link, optionally behind a passcode. Pages can optionally keep a small shared database (the `db`
+capability).
 
 Single owner (one admin token). Zero runtime npm dependencies: Node.js >= 22 built-ins only
 (`node:http`, `node:fs`, `node:crypto`, `node:path`, `node:url`, `node:test`, global `fetch`).
@@ -48,7 +49,8 @@ docs/SPEC.md                 this file
 
 Derived keys: `sessionKey = HMAC-SHA256(SESSION_SECRET || ADMIN_TOKEN, 'self-artifact:session:' + sha256hex(ADMIN_TOKEN + '\0' + (ADMIN_PASSWORD || '')))`
 (so rotating the token or password always signs out every session),
-`contentKey = HMAC-SHA256(SESSION_SECRET || ADMIN_TOKEN, 'self-artifact:content')`.
+`contentKey = HMAC-SHA256(SESSION_SECRET || ADMIN_TOKEN, 'self-artifact:content')`,
+`unlockKey = HMAC-SHA256(SESSION_SECRET || ADMIN_TOKEN, 'self-artifact:unlock')` (passcode unlock cookies).
 `loadConfig` throws a clear Error if ADMIN_TOKEN is missing/short.
 
 ## Identifiers and validation
@@ -65,6 +67,9 @@ Derived keys: `sessionKey = HMAC-SHA256(SESSION_SECRET || ADMIN_TOKEN, 'self-art
   bidi overrides/isolates removed), then strings are trimmed; empty → unset.
 - `visibility`: `"private"` (owner only, default) or `"link"` (anyone with the URL).
 - `capabilities`: object; only key so far `db` (boolean, default false).
+- `passcode` (PATCH only): compared after `normalize('NFC')` and trimming, so composed and
+  decomposed Vietnamese match and stray spaces don't matter; then 6–128 code points, no C0/DEL/C1
+  control characters. Stored only as a scrypt hash.
 
 ## Storage (filesystem, JSON + content-addressed blobs)
 
@@ -79,6 +84,7 @@ meta.json:
 {
   "id": "k3m9x0...", "title": "Sales dashboard", "description": "", "icon": "chart",
   "visibility": "private", "capabilities": { "db": false },
+  "passcode": null,
   "createdAt": "2026-11-19T03:00:00.000Z", "updatedAt": "2026-11-19T03:05:00.000Z",
   "epoch": 1, "latest": 2,
   "versions": [
@@ -92,6 +98,15 @@ meta.json:
   serialized (per-artifact async mutex). All metas are loaded into memory at startup.
 - `epoch` increments whenever visibility changes from `link` to `private` or on `revokeLinks`;
   it is part of every content-token signature, so old content URLs stop working.
+- `passcode`: `null`, or `{ "alg": "scrypt", "N": 16384, "r": 8, "p": 1, "salt": "<base64url, 16 bytes>",
+  "hash": "<base64url, 32 bytes>", "setAt": "…" }` (a new random salt every time a passcode is set;
+  loading accepts N 1024–65536, r 1–8, p 1–2). A malformed record makes the artifact fail to load
+  (skipped with a warning) rather than become open.
+- On disk only, a link-shared artifact with a passcode has `"visibility": "link+passcode"` (in memory
+  and in the API it is `link` + `hasPasscode`). Builds before 0.5.0 ignore `passcode` but turn an
+  unknown visibility into `private`, so running an older build fails closed (owner-only; if it saves
+  the meta, the artifact stays private). `link+passcode` without a valid passcode record loads as
+  `private`.
 - Delete removes the whole artifact directory.
 
 ## Auth
@@ -111,6 +126,40 @@ meta.json:
   first, then check + compare + record happen synchronously (no race). Client IP =
   `CF-Connecting-IP`, else first `X-Forwarded-For` (both only with TRUST_PROXY), else socket address.
 
+## Passcodes (link sharing with a passcode)
+
+- While `visibility` is `link` and `passcode` is set, every non-owner request to `/a/<id>` or
+  `/a/<id>/raw` gets the passcode form (`renderPasscodePage`, `200`) instead of the artifact,
+  unless the request carries a valid unlock cookie. The form names nothing about the artifact (no
+  title, description, version or content URL). Private artifacts still redirect to `/login`; the
+  passcode never opens a private artifact. The owner never sees the form.
+- `POST /a/<id>` or `POST /a/<id>/raw`, `Content-Type: application/x-www-form-urlencoded`, field
+  `passcode`, body ≤ 4 KB. Works without JavaScript. Right → `303` to the same path with
+  `Set-Cookie: sa_unlock=v1.<exp>.<sig>; Path=/a/<id>; Max-Age=604800; HttpOnly; SameSite=Lax`
+  (+ `Secure` over HTTPS), `sig` = `base64url(HMAC-SHA256(unlockKey, "unlock/v1/<id>/<epoch>/<salt>/<exp>"))`,
+  7 days. Wrong → the form again with `403`; empty → `400`; limits below (`429`, `503`); other content types → `415`; owner,
+  no passcode or already unlocked → `303` to the page; private or missing → `303` to `/login`.
+- An unlock is valid only for that artifact, its current `epoch` and its current passcode
+  (salt): changing or removing the passcode, `revokeLinks`, or making the artifact private and
+  sharing it again ends every unlock. Setting the passcode it already has changes nothing. People
+  who know the passcode can of course enter it again: only a new passcode shuts them out.
+- Limits (all configurable through `rateLimits`, see `DEFAULT_RATE_LIMITS` in config.js):
+  - wrong passcodes per (artifact + current passcode, client IP or IPv6 /64): 10 / 15 min, and per
+    (artifact + current passcode) across all clients: 50 / 15 min → the form with `429` "Too many
+    wrong passcodes" and `Retry-After`, even for the right passcode. Each attempt is counted before
+    the (async, ~40 ms) scrypt check and taken back when it succeeds, so concurrent guesses can't
+    exceed the limits. The budgets are keyed by the passcode's salt: setting a new passcode starts
+    fresh ones, which is how the owner ends a lockout. When the per-artifact budget runs out, one
+    warning is logged (artifact id only; no guesses, no addresses).
+  - every attempt, right or wrong, per client: token bucket 0.2/s, burst 10 → `429` "Too many
+    attempts" (knowing the passcode doesn't buy unlimited scrypt work).
+  - at most 2 scrypt checks at once server-wide (scrypt shares libuv's thread pool with file I/O);
+    up to 32 more wait, the rest get the form with `503` "The server is busy" and `Retry-After: 2`.
+    The wrong-passcode budgets are checked once a check slot is held.
+- Content tokens: see below; every token of a passcode-protected artifact (owner tokens too) is
+  signed over its salt, so all of them stop working when the passcode changes or is removed, and a
+  leaked owner URL can't outlive a passcode change.
+
 ## Content capability URLs (how artifact pages are served)
 
 Artifact files are never served from an unguarded path. The viewer page embeds the artifact in
@@ -121,7 +170,8 @@ a sandboxed iframe whose `src` is a capability URL:
 ```
 - `exp` = unix seconds, `Math.ceil((nowSec + ttlSec) / 3600) * 3600` (stable within an hour).
 - `k` = `o` (issued to owner) or `v` (issued to a link viewer).
-- `sig` = first 32 chars of `base64url(HMAC-SHA256(contentKey, "<id>/<version>/<exp>/<k>/<epoch>"))`.
+- `sig` = first 32 chars of `base64url(HMAC-SHA256(contentKey, "<id>/<version>/<exp>/<k>/<epoch>"))`;
+  while the artifact has a passcode, the signed string ends in `/<passcode salt>` (both kinds).
 - Valid iff sig matches (timing-safe), `exp > now`, artifact exists, version exists, epoch is
   current. Invalid/expired → 403 small HTML page "This link has expired" with a link to `/a/<id>`.
 - Path: URL-decode each segment; empty path or trailing `/` → append `index.html`; exact match
@@ -221,8 +271,9 @@ All page responses (not `/c/`) carry:
 |---|---|
 | `GET /` | owner → gallery page; else 302 `/login?next=%2F` |
 | `GET /login?next=<path>` | login page; if already owner → 302 to next. `next` must be a local path (starts with `/`, not `//` or `/\`), else `/` |
-| `GET /a/<id>` (`?v=<n>` owner only) | viewer page. Owner: full data, `k=o`. Non-owner + `visibility=link`: latest version only, `k=v`. Non-owner otherwise (private or missing) → 302 `/login?next=/a/<id>`. Owner + missing artifact/version → 404 page. `/a/<id>/` → 301 to `/a/<id>` |
-| `GET /a/<id>/og.png` | link-preview card (`src/server/og/`): 1200×630 PNG with title, description, `preview.details`, the PUBLIC_URL host and the gallery tile's tint and initial (Be Vietnam Pro, SIL OFL). Owner always; others only while `visibility=link`, else 404. `Cache-Control: private, max-age=3600`, `ETag: "og-<hash>"` (304), in-memory LRU of 64 cards. Dates use the process time zone (`TZ`, default UTC). The viewer page links it with Open Graph / Twitter tags (`og:title`, `og:description` = description or details, `og:url`, `og:image` + type/size/alt, `twitter:card=summary_large_image`) |
+| `GET /a/<id>` (`?v=<n>` owner only) | viewer page. Owner: full data, `k=o`. Non-owner + `visibility=link`: latest version only, `k=v` (with a passcode: only after unlocking, else the passcode form). Non-owner otherwise (private or missing) → 302 `/login?next=/a/<id>`. Owner + missing artifact/version → 404 page. `/a/<id>/` → 301 to `/a/<id>` |
+| `POST /a/<id>`, `POST /a/<id>/raw` | passcode form submission (see Passcodes). Other methods on these paths → 405 with `Allow: GET, HEAD, POST` |
+| `GET /a/<id>/og.png` | link-preview card (`src/server/og/`): 1200×630 PNG with title, description, `preview.details`, the PUBLIC_URL host and the gallery tile's tint and initial (Be Vietnam Pro, SIL OFL). Owner always; others only while `visibility=link`, else 404. While the artifact has a passcode, non-owners always get the same generic card ("Protected artifact", a padlock tile, the host and the tile's tint) whatever their cookies. `Cache-Control: private, max-age=3600`, `ETag: "og-<hash>"` (304), in-memory LRU of 64 cards. Dates use the process time zone (`TZ`, default UTC). The viewer page links it with Open Graph / Twitter tags (`og:title`, `og:description` = description or details, `og:url`, `og:image` + type/size/alt, `twitter:card=summary_large_image`) |
 | `GET /a/<id>/raw` (`?v=<n>` owner only) | same access rules; 302 to a fresh content URL of the entry file (full-page view without the shell) |
 | `GET /c/...` | content (above) |
 | `GET /assets/<name>` | static file from `src/web/assets/`; name must match `/^[a-z0-9][a-z0-9._-]*\.(css|js|svg|png|ico|woff2)$/`; `Cache-Control: public, max-age=86400` |
@@ -241,6 +292,7 @@ renderLoginPage({ next, error, assetVersion })        // form → POST /api/logi
 renderGalleryPage({ assetVersion, publicUrl })          // gallery.js fetches /api/artifacts
 renderViewerPage({ assetVersion, data })                // see `data` below; viewer.js
 renderErrorPage({ status, title, message, assetVersion, showLogin }) // showLogin: link to /login
+renderPasscodePage({ assetVersion, action, error, loginUrl, shareUrl, preview }) // form → POST action; no scripts
 ```
 
 `renderViewerPage` embeds `data` as
@@ -248,7 +300,7 @@ renderErrorPage({ status, title, message, assetVersion, showLogin }) // showLogi
 escaped as `\u003c` `\u003e` `\u0026` `\u2028` `\u2029`. `data`:
 ```json
 {
-  "artifact": { "id", "title", "description", "icon", "visibility", "capabilities",
+  "artifact": { "id", "title", "description", "icon", "visibility", "hasPasscode", "capabilities",
                 "createdAt", "updatedAt", "latest", "versionCount" },
   "versions": [ { "version", "createdAt", "label", "size" } ],   // owner: all (ascending); viewer: only the shown one
   "version":  { "version", "createdAt", "label", "size", "entry" },
@@ -261,8 +313,9 @@ escaped as `\u003c` `\u003e` `\u0026` `\u2028` `\u2029`. `data`:
 }
 ```
 Owner actions in the viewer (fetch, same-origin credentials, header `X-SA-CSRF: 1`):
-`PATCH /api/artifacts/<id>` `{visibility}` / `{title}`, `DELETE /api/artifacts/<id>` then go to
-`/`. Version switch = navigate to `/a/<id>?v=<n>`.
+`PATCH /api/artifacts/<id>` `{visibility}` / `{title}` / `{passcode}` (set from the share panel's
+Passcode box; `null` removes; the value is cleared from the page when the box closes),
+`DELETE /api/artifacts/<id>` then go to `/`. Version switch = navigate to `/a/<id>?v=<n>`.
 Gallery: `GET /api/artifacts?q=&limit=200`; logout = `POST /api/logout` then go to `/login`.
 Login: `POST /api/login` `{secret}` → 204 → navigate to `next`; 401 → "Wrong token"; 429 → "Too many attempts".
 
@@ -278,7 +331,7 @@ database writes, 1 MB for everything else. `headersTimeout` is 30 s. Wrong metho
 
 `ArtifactSummary`:
 ```json
-{ "id", "title", "description", "icon", "visibility", "capabilities", "createdAt", "updatedAt",
+{ "id", "title", "description", "icon", "visibility", "hasPasscode", "capabilities", "createdAt", "updatedAt",
   "latest", "versionCount", "size", "url" }   // size = latest version total bytes; url = PUBLIC_URL + "/a/" + id
 ```
 `ArtifactDetail` = summary + `"versions": [ { "version", "createdAt", "label", "entry", "size", "files": [ { "path", "size", "sha256", "type" } ] } ]` (ascending).
@@ -292,7 +345,7 @@ database writes, 1 MB for everything else. `headersTimeout` is 30 s. Wrong metho
 | `POST /api/artifacts` | PublishBody | `201 PublishResult` |
 | `GET /api/artifacts/<id>` | — | `ArtifactDetail` |
 | `PUT /api/artifacts/<id>` | PublishBody (+ `mode`, `remove`, `baseVersion`) | `200 PublishResult` (new version) |
-| `PATCH /api/artifacts/<id>` | `{ title?, description?, icon?, visibility?, capabilities?, revokeLinks? }` | `200 ArtifactDetail` (no new version) |
+| `PATCH /api/artifacts/<id>` | `{ title?, description?, icon?, visibility?, capabilities?, revokeLinks?, passcode? }` | `200 ArtifactDetail` (no new version). `passcode`: string sets it, `null` or `""` removes it; the response only says `hasPasscode` |
 | `DELETE /api/artifacts/<id>` | — | `204` |
 | `GET /api/artifacts/<id>/files/<path>?version=<n>` | — | raw bytes, `Content-Type: application/octet-stream`, `Content-Disposition: attachment`, `CSP: sandbox`, `X-Content-Type-Options: nosniff` (real type is in ArtifactDetail) |
 | `… /api/artifacts/<id>/db…` | see database table | |
@@ -352,8 +405,8 @@ self-artifact publish <file.html|dir> [options]       print "Published v<n> · <
 self-artifact list [-q TEXT] [--limit N] [--json]
 self-artifact info <id|url> [--json]                  metadata + versions
 self-artifact read <id|url> [--version N] [--path P] [--out DIR [--force]]   no --out: print file (default entry) to stdout; --out: download all files of the version (refuses to overwrite existing files without --force)
-self-artifact share <id|url> [--private]              visibility link (or private)
-self-artifact edit <id|url> [--title T] [--description D] [--icon I] [--db | --no-db]
+self-artifact share <id|url> [--private] [--passcode CODE | --no-passcode]   visibility link (or private); --passcode - reads stdin / prompts twice
+self-artifact edit <id|url> [--title T] [--description D] [--icon I] [--db | --no-db] [--passcode CODE | --no-passcode]
 self-artifact delete <id|url> [--yes]                 asks for confirmation on a TTY unless --yes
 self-artifact open <id|url>                           print URL and open it in the browser (xdg-open / open / start)
 self-artifact db <id|url> collections
@@ -402,19 +455,21 @@ Tools (same config, API client and republish memory as the CLI):
 - `publish_artifact` `{ file_path (required: .html file or directory; absolute, or relative to the server cwd), files? (object: published path → local source path), title?, description?, icon?, label?, visibility? ("private"|"link"), url? (existing artifact URL/id to update), new? (boolean), db? (boolean) }`
 - `list_artifacts` `{ query?, limit? }`
 - `read_artifact` `{ url (required), version?, path?, out_dir?, overwrite? }` → metadata + text of the file (default entry; text up to 200 KB) or, with out_dir, writes all files there (existing files only with overwrite: true)
-- `update_artifact` `{ url (required), title?, description?, icon?, visibility?, db? }` → metadata only (share / unshare / rename)
+- `update_artifact` `{ url (required), title?, description?, icon?, visibility?, db?, passcode? }` → metadata only (share / unshare / rename / passcode; `passcode: ""` removes it)
 - `delete_artifact` `{ url (required) }`
 - `artifact_data` `{ url (required), action ("collections"|"list"|"get"|"set"|"update"|"add"|"delete"), collection?, doc_id?, data?, where?, limit?, offset? }`
 
 ## Implementation notes (behavior beyond the tables above)
 
 - Unknown fields in publish bodies, file entries, PATCH bodies and `capabilities` → 400 (catches typos).
-  In PATCH, `null` or `""` clears a field (a cleared title becomes `"Untitled"`); empty strings in a
-  publish body mean "not given". PUT without `entry` keeps the previous entry if it is still present.
+  In PATCH, `null` or `""` clears a field (a cleared title becomes `"Untitled"`, a cleared passcode is
+  removed); empty strings in a publish body mean "not given". A whitespace-only passcode is a 400,
+  never a removal. Publish bodies don't take a passcode (400 unknown field). PUT without `entry` keeps the previous entry if it is still present.
 - `next` is normalized like a browser would (`new URL(next, base)`) before validation; anything that
   leaves the origin or normalizes to a `//…` path becomes `/`.
 - Viewer-kind (`v`) content tokens additionally require the artifact to still be shared by link;
-  owner-kind (`o`) tokens work until they expire or the epoch changes (`revokeLinks`). Treat
+  owner-kind (`o`) tokens work until they expire, the epoch changes (`revokeLinks`) or the passcode
+  is set, changed or removed. Treat
   owner full-page URLs as bearer links.
 - An expired token on `_sa/db/*` → `403 {"error":"expired"}` (JSON, for fetch callers); files and
   `runtime.js` get the HTML "expired" page. A bare `/c/<id>/<n>/<cap>` redirects (301) to `…/<cap>/`.

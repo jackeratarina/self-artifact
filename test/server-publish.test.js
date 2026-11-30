@@ -444,7 +444,7 @@ describe('list', () => {
     assert.equal(r.body.total, 3);
     assert.deepEqual(r.body.artifacts.map((a) => a.title), ['Gamma', 'Beta', 'Alpha report']);
     const summary = r.body.artifacts[0];
-    assert.deepEqual(Object.keys(summary).sort(), ['capabilities', 'createdAt', 'description', 'icon', 'id', 'latest', 'size',
+    assert.deepEqual(Object.keys(summary).sort(), ['capabilities', 'createdAt', 'description', 'hasPasscode', 'icon', 'id', 'latest', 'size',
       'title', 'updatedAt', 'url', 'versionCount', 'visibility']);
     assert.equal(summary.size, 5);
 

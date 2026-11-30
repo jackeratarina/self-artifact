@@ -65,6 +65,10 @@ export const DEFAULT_RATE_LIMITS = {
   dbReadPerArtifact: { rate: 100, burst: 200 },
   loginPerIp: { max: 10, windowMs: 15 * 60 * 1000 }, // failures per window per client
   loginGlobal: { max: 100, windowMs: 15 * 60 * 1000 }, // failed /api/login attempts per window, all clients
+  passcodePerClient: { max: 10, windowMs: 15 * 60 * 1000 }, // wrong passcodes per artifact per client
+  passcodePerArtifact: { max: 50, windowMs: 15 * 60 * 1000 }, // wrong passcodes per artifact, all clients
+  passcodeAttemptsPerClient: { rate: 0.2, burst: 10 }, // every passcode attempt, right or wrong
+  passcodeChecks: { active: 2, waiting: 32 }, // concurrent scrypt checks server-wide, and how many may wait
 };
 
 function resolveRateLimits(overrides) {
@@ -124,6 +128,7 @@ export function deriveKeys({ sessionSecret, adminToken, adminPassword }) {
   return {
     sessionKey: derive(`self-artifact:session:${fingerprint}`),
     contentKey: derive('self-artifact:content'),
+    unlockKey: derive('self-artifact:unlock'),
   };
 }
 

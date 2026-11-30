@@ -23,7 +23,9 @@ const LEAKY_TOKEN = 'leaky-secret-token-ZZ9q8w7e6r5t4y3u'; // only ever used mal
 const RAW_CONTROL = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/; // anything but "\n"
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const POSIX = process.platform !== 'win32';
-const ID_URL_RE = /^Published v(\d+) · (private|link) · (http:\/\/127\.0\.0\.1:\d+\/a\/([a-z0-9]{24}))$/m;
+const ID_URL_RE = /^Published v(\d+) · (private|link(?:\+passcode)?) · (http:\/\/127\.0\.0\.1:\d+\/a\/([a-z0-9]{24}))$/m;
+// Every passcode the tests set successfully: none may ever be printed.
+const PASSCODES = ['tiger-lily-42', 'Caf\u00e9 au lait', 'Cafe\u0301 au lait', 'another-one-99', 'typed-at-prompt-1', 'typed-at-prompt-2'];
 
 let fake;
 let closedUrl; // a local port nothing listens on
@@ -65,6 +67,45 @@ function run(args, { config, env = {}, input, cwd = work } = {}) {
       resolve(res);
     });
     child.stdin.end(input ?? '');
+  });
+}
+
+/**
+ * Run the CLI as if stdin were a terminal (isTTY, no-op raw mode) and type each answer plus Enter
+ * once its hidden prompt ("Passcode: ", then "Repeat passcode: ") shows up on stderr.
+ */
+function runAtPrompts(args, answers, { config }) {
+  const probe = path.join(tmp, 'tty-probe.mjs');
+  fs.writeFileSync(probe, `
+    Object.defineProperty(process.stdin, 'isTTY', { value: true });
+    process.stdin.setRawMode = function setRawMode() { return this; };
+    const { main } = await import(${JSON.stringify(pathToFileURL(path.join(ROOT, 'src/cli/main.js')).href)});
+    const code = await main(process.argv.slice(2));
+    if (typeof code === 'number') process.exitCode = code;
+  `);
+  const prompts = ['Passcode: ', 'Repeat passcode: '];
+  const env = { PATH: process.env.PATH, HOME: path.join(tmp, 'home'), SELF_ARTIFACT_CONFIG_DIR: config };
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [probe, ...args], { cwd: work, env, stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    let typed = 0;
+    let ended = false;
+    child.stdin.on('error', () => {}); // the CLI may exit before reading everything
+    child.stdout.on('data', (d) => { stdout += d; });
+    child.stderr.on('data', (d) => {
+      stderr += d;
+      while (typed < answers.length && stderr.includes(prompts[typed])) child.stdin.write(`${answers[typed++]}\r`);
+      if (typed === answers.length && !ended) {
+        ended = true;
+        child.stdin.end();
+      }
+    });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      outputs.push(stdout, stderr);
+      resolve({ code, stdout, stderr });
+    });
   });
 }
 
@@ -718,7 +759,7 @@ test('share, edit and delete', async () => {
   assert.deepEqual(newRequests(since)[0].body, { description: '', capabilities: { db: false } });
   const nothing = await run(['edit', p.id], { config });
   assert.equal(nothing.code, 2);
-  assert.match(nothing.stderr, /nothing to change/);
+  assert.match(nothing.stderr, /nothing to change — pass --title, --description, --icon, --db, --no-db, --passcode or --no-passcode/);
   const editJson = JSON.parse((await run(['edit', p.id, '--title', 'Again', '--json'], { config })).stdout);
   assert.equal(editJson.title, 'Again');
 
@@ -735,6 +776,147 @@ test('share, edit and delete', async () => {
   const again = await run(['delete', p.id, '-y'], { config });
   assert.equal(again.code, 1);
   assert.match(again.stderr, /artifact [a-z0-9]{24} not found/);
+});
+
+test('share and edit set or remove a passcode; list, info and publish show it', async () => {
+  const config = loggedIn();
+  write('pass/page.html', '<title>Locked</title>');
+  const p = published(await run(['publish', 'pass/page.html'], { config }));
+  const lastPatch = () => fake.find('PATCH', `/api/artifacts/${p.id}`).at(-1).body;
+
+  const share = await run(['share', p.url, '--passcode', 'tiger-lily-42'], { config });
+  assert.equal(share.code, 0, share.stderr);
+  assert.equal(share.stdout, `Shared "Locked" — anyone with the link and the passcode can view it:\n${p.url}\n` +
+    'Passcode set — send it separately from the link (it can\'t be shown again).\n');
+  assert.deepEqual(lastPatch(), { visibility: 'link', passcode: 'tiger-lily-42' });
+  assert.equal(fake.artifacts.get(p.id).passcode, 'tiger-lily-42');
+
+  const list = await run(['list', '-q', 'Locked'], { config });
+  assert.match(list.stdout, new RegExp(`^Locked\\s+link\\+passcode\\s+v1\\s+\\S+ \\S+\\s+${p.url}$`, 'm'));
+  const info = await run(['info', p.id], { config });
+  assert.match(info.stdout, /^ {2}Visibility {3}link \(anyone with the URL and the passcode can view\)$/m);
+  assert.match(info.stdout, /^ {2}Passcode {5}on \(link viewers must enter it\)$/m);
+  const infoJson = JSON.parse((await run(['info', p.id, '--json'], { config })).stdout);
+  assert.equal(infoJson.hasPasscode, true);
+  assert.equal('passcode' in infoJson, false);
+  const republish = await run(['publish', 'pass/page.html'], { config });
+  assert.equal(published(republish).visibility, 'link+passcode');
+  // Sharing again (no passcode flag) keeps the passcode and does not send the field.
+  const again = await run(['share', p.id], { config });
+  assert.equal(again.stdout, `Shared "Locked" — anyone with the link and the passcode can view it:\n${p.url}\n`);
+  assert.deepEqual(lastPatch(), { visibility: 'link' });
+
+  // Private: the passcode stays and applies once shared again.
+  const priv = await run(['share', p.id, '--private'], { config });
+  assert.equal(priv.stdout, `"Locked" is private — only you can view it (earlier share links stop working):\n${p.url}\n` +
+    'It has a passcode, which applies once it is shared.\n');
+  assert.match((await run(['list', '-q', 'Locked'], { config })).stdout, /^Locked\s+private\s+v2\s/m);
+  assert.match((await run(['info', p.id], { config })).stdout, /^ {2}Passcode {5}on \(link viewers must enter it\)$/m);
+
+  // edit: a passcode alone is something to change. "-" reads the first non-empty line of stdin
+  // (NFC-normalized and trimmed, like the server does).
+  const fromStdin = await run(['edit', p.id, '--passcode', '-'], { config, input: '\n  Cafe\u0301 au lait  \nsecond line\n' });
+  assert.equal(fromStdin.code, 0, fromStdin.stderr);
+  assert.equal(fromStdin.stdout, `Updated "Locked" · ${p.url}\n` +
+    'Passcode set — it applies once the artifact is shared; send it separately from the link (it can\'t be shown again).\n');
+  assert.deepEqual(lastPatch(), { passcode: 'Caf\u00e9 au lait' });
+
+  const removed = await run(['edit', p.id, '--no-passcode', '--title', 'Open'], { config });
+  assert.equal(removed.code, 0, removed.stderr);
+  assert.equal(removed.stdout, `Updated "Open" · ${p.url}\nPasscode removed.\n`);
+  assert.deepEqual(lastPatch(), { title: 'Open', passcode: null });
+  assert.equal(fake.artifacts.get(p.id).passcode, null);
+  assert.match((await run(['info', p.id], { config })).stdout, /^ {2}Passcode {5}off$/m);
+
+  // 128 code points are fine even when they take 256 UTF-16 units.
+  const long = await run(['edit', p.id, '--passcode', '\u{1F512}'.repeat(128)], { config });
+  assert.equal(long.code, 0, long.stderr);
+  assert.equal([...fake.artifacts.get(p.id).passcode].length, 128);
+
+  assert.equal((await run(['edit', p.id, '--passcode=another-one-99'], { config })).code, 0);
+  const shareRemove = await run(['share', p.id, '--no-passcode'], { config });
+  assert.equal(shareRemove.code, 0, shareRemove.stderr);
+  assert.equal(shareRemove.stdout, `Shared "Open" — anyone with the link can view it:\n${p.url}\nPasscode removed.\n`);
+  assert.deepEqual(lastPatch(), { visibility: 'link', passcode: null });
+  assert.match((await run(['list', '-q', 'Open'], { config })).stdout, /^Open\s+link\s+v2\s/m);
+
+  // --json prints what the server returned (hasPasscode, never the passcode).
+  const json = JSON.parse((await run(['share', p.id, '--passcode', 'tiger-lily-42', '--json'], { config })).stdout);
+  assert.equal(json.hasPasscode, true);
+  assert.equal(JSON.stringify(json).includes('tiger-lily'), false);
+
+  // Older servers report no hasPasscode (no Passcode row) and reject the field: that error surfaces.
+  fake.setDetailHook((d) => {
+    const { hasPasscode: _, ...rest } = d;
+    return rest;
+  });
+  try {
+    const old = await run(['info', p.id], { config });
+    assert.equal(old.code, 0, old.stderr);
+    assert.doesNotMatch(old.stdout, /Passcode/);
+    assert.match(old.stdout, /^ {2}Visibility {3}link \(anyone with the URL can view\)$/m);
+    assert.match((await run(['share', p.id], { config })).stdout, /^Shared "Open" — anyone with the link can view it:$/m);
+  } finally {
+    fake.setDetailHook(null);
+  }
+  fake.setOverride((method) => (method === 'PATCH' ? [400, { error: 'bad_request', message: 'unknown field in body: passcode' }] : null));
+  try {
+    const old = await run(['share', p.id, '--passcode', 'tiger-lily-42'], { config });
+    assert.equal(old.code, 1);
+    assert.equal(old.stderr, 'self-artifact: unknown field in body: passcode\n');
+    assert.equal(old.stdout, '');
+  } finally {
+    fake.setOverride(null);
+  }
+});
+
+test('bad passcodes and conflicting passcode flags are refused before any request', async () => {
+  const config = loggedIn();
+  const p = published(await run(['publish', write('badpass/page.html', '<title>Bad pass</title>')], { config }));
+  const since = fake.requests.length;
+  const cases = [
+    [['share', p.id, '--passcode', 'qz9'], /the passcode must be 6 to 128 characters \(got 3\)/],
+    [['edit', p.id, '--passcode', '  qz9  '], /must be 6 to 128 characters \(got 3\)/],
+    [['edit', p.id, '--passcode', 'x'.repeat(129)], /must be 6 to 128 characters \(got 129\)/],
+    [['edit', p.id, '--passcode', '\u{1F512}'.repeat(129)], /must be 6 to 128 characters \(got 129\)/],
+    [['share', p.id, '--passcode', ''], /the passcode is empty — use --no-passcode to remove it/],
+    [['edit', p.id, '--passcode=   '], /the passcode is empty — use --no-passcode to remove it/],
+    [['share', p.id, '--passcode', 'tab\there'], /the passcode must not contain control characters/],
+    [['share', p.id, '--passcode', 'tiger-lily-42', '--no-passcode'], /--passcode and --no-passcode cannot be combined/],
+    [['edit', p.id, '--no-passcode', '--passcode=tiger-lily-42'], /--passcode and --no-passcode cannot be combined/],
+    [['share', p.id, '--passcode', '-'], /no passcode given \(pipe it on stdin or type it at the prompt; --no-passcode removes it\)/, ''],
+    [['edit', p.id, '--passcode', '-'], /no passcode given/, '\n   \n'],
+    [['share', p.id, '--passcode', '-'], /must be 6 to 128 characters \(got 3\)/, 'qz9\n'],
+    [['share', p.id, '--passcode'], /option --passcode requires a value/],
+    [['share', p.id, '--no-passcode=yes'], /option --no-passcode does not take a value/],
+  ];
+  for (const [args, re, input] of cases) {
+    const r = await run(args, { config, input });
+    assert.equal(r.code, 2, `${args.join(' ')}: ${r.stderr}`);
+    assert.match(r.stderr, re);
+    assert.equal(r.stdout, '');
+  }
+  assert.equal(newRequests(since).length, 0, 'nothing was sent');
+  assert.equal(fake.artifacts.get(p.id).visibility, 'private');
+});
+
+test('--passcode - on a terminal asks twice without echo and refuses a mismatch', async () => {
+  const config = loggedIn();
+  const p = published(await run(['publish', write('ttypass/page.html', '<title>Prompted</title>')], { config }));
+  const since = fake.requests.length;
+  const mismatch = await runAtPrompts(['share', p.id, '--passcode', '-'], ['typed-at-prompt-1', 'typed-at-prompt-2'], { config });
+  assert.equal(mismatch.code, 2, mismatch.stderr);
+  assert.match(mismatch.stderr, /^Passcode: \nRepeat passcode: \nself-artifact: the two passcodes do not match — nothing was changed$/m);
+  const empty = await runAtPrompts(['edit', p.id, '--passcode', '-'], [''], { config });
+  assert.equal(empty.code, 2, empty.stderr);
+  assert.match(empty.stderr, /^Passcode: \nself-artifact: no passcode given/);
+  assert.equal(newRequests(since).length, 0, 'nothing was sent');
+
+  const ok = await runAtPrompts(['share', p.id, '--passcode', '-'], ['typed-at-prompt-1', ' typed-at-prompt-1'], { config });
+  assert.equal(ok.code, 0, ok.stderr);
+  assert.equal(ok.stderr, 'Passcode: \nRepeat passcode: \n');
+  assert.match(ok.stdout, /^Shared "Prompted" — anyone with the link and the passcode can view it:$/m);
+  assert.deepEqual(newRequests(since).map((r) => r.body), [{ visibility: 'link', passcode: 'typed-at-prompt-1' }]);
 });
 
 test('open prints the URL and starts the opener (and never fails without one)', { skip: process.platform !== 'linux' }, async () => {
@@ -1186,5 +1368,13 @@ test('the token never appears in any output', () => {
     assert.equal(text.includes(FAKE_TOKEN), false, `token leaked in:\n${text}`);
     assert.equal(text.includes(BAD_TOKEN), false, `bad token leaked in:\n${text}`);
     assert.equal(text.includes('leaky-secret'), false, `malformed token leaked in:\n${text}`);
+  }
+});
+
+test('passcodes never appear in any output', () => {
+  assert.ok(outputs.length > 50, 'expected the other tests to have run first');
+  for (const text of outputs) {
+    for (const code of PASSCODES) assert.equal(text.includes(code), false, `passcode ${code} leaked in:\n${text}`);
+    assert.equal(text.includes('\u{1F512}'.repeat(4)), false, `the long passcode leaked in:\n${text}`);
   }
 });

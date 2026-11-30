@@ -31,10 +31,13 @@
 
   function card(a) {
     const shared = a.visibility === 'link';
+    const passcode = shared && a.hasPasscode === true;
     const title = a.title || 'Untitled';
     const href = '/a/' + encodeURIComponent(a.id);
-    const vis = SA.el('span', { class: 'vis' + (shared ? ' vis-shared' : '') },
-      [SA.icon(shared ? 'globe' : 'lock'), shared ? 'Shared' : 'Private']);
+    const vis = SA.el('span', {
+      class: 'vis' + (shared ? ' vis-shared' : ''),
+      title: passcode ? 'Shared with a passcode' : shared ? 'Anyone with the link can view' : 'Only you can view',
+    }, [SA.icon(passcode ? 'key' : shared ? 'globe' : 'lock'), passcode ? 'Passcode' : shared ? 'Shared' : 'Private']);
     const meta = SA.el('div', { class: 'card-meta' },
       [SA.el('span', { text: 'v' + (a.latest || 1) }), sep(), SA.timeEl(a.updatedAt), sep(), vis]);
     const link = SA.el('a', { class: 'card', href }, [
@@ -52,7 +55,8 @@
     copy.addEventListener('click', async () => {
       const ok = await SA.copyText(a.url || location.origin + href);
       if (!ok) SA.toast("Couldn't copy the link.", 'error');
-      else SA.toast(shared ? 'Link copied' : 'Link copied. It is private, so only you can open it.');
+      else SA.toast(!shared ? 'Link copied. It is private, so only you can open it.'
+        : passcode ? 'Link copied. Viewers also need the passcode.' : 'Link copied');
     });
     return SA.el('li', { class: 'card-item' }, [link, copy]);
   }

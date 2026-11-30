@@ -4,7 +4,9 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
-import { renderErrorPage, renderGalleryPage, renderLoginPage, renderViewerPage } from '../src/web/pages.js';
+import {
+  renderErrorPage, renderGalleryPage, renderLoginPage, renderPasscodePage, renderViewerPage, shareTexts,
+} from '../src/web/pages.js';
 
 const ASSETS = new URL('../src/web/assets/', import.meta.url);
 const ASSET_NAME = /^[a-z0-9][a-z0-9._-]*\.(css|js|svg|png|ico|woff2)$/;
@@ -171,7 +173,7 @@ test('renderLoginPage shows an escaped error', () => {
 });
 
 test('render functions tolerate missing arguments', () => {
-  for (const html of [renderLoginPage({}), renderGalleryPage({}), renderErrorPage({}), renderViewerPage({ data: {} })]) {
+  for (const html of [renderLoginPage({}), renderGalleryPage({}), renderErrorPage({}), renderViewerPage({ data: {} }), renderPasscodePage({})]) {
     assertDocument(html);
     assertCspSafe(html);
     assert.ok(!html.includes('undefined'), 'no "undefined" leaks into the page');
@@ -193,7 +195,7 @@ test('renderGalleryPage returns the gallery shell with publish instructions', ()
   assert.ok(html.includes('<a href="/skill.md">https://artifact.example.com/skill.md</a>'));
   assert.match(html, /<input [^>]*id="search"[^>]*type="search"/);
   assert.match(html, /id="sign-out"/);
-  for (const name of ['link', 'lock', 'globe', 'check', 'copy']) {
+  for (const name of ['link', 'lock', 'globe', 'check', 'copy', 'key']) {
     assert.ok(html.includes(`<svg data-icon="${name}" `), `icon template has ${name}`);
   }
 });
@@ -202,6 +204,69 @@ test('renderGalleryPage escapes publicUrl', () => {
   const html = renderGalleryPage({ assetVersion: '1', publicUrl: `https://x.example/${HOSTILE}` });
   assertPage(html);
   assertNoRawHostile(html);
+});
+
+// ------------------------------------------------------------- passcode
+
+test('renderPasscodePage: a plain form that posts to its own path and names nothing', () => {
+  const html = renderPasscodePage({
+    assetVersion: '7', action: `/a/${ID}/raw`, loginUrl: `/login?next=%2Fa%2F${ID}%2Fraw`,
+    shareUrl: `https://artifact.example.com/a/${ID}`, preview: { image: `https://artifact.example.com/a/${ID}/og.png?v=abc` },
+  });
+  assertPage(html);
+  assert.match(html, /<title>Passcode required · self-artifact<\/title>/);
+  assert.match(html, /<body class="passcode-page">/);
+  assert.ok(html.includes(`<form class="panel-form" id="passcode-form" method="post" action="/a/${ID}/raw">`));
+  assert.match(html, /<input class="input" id="passcode" name="passcode" type="password" autocomplete="off"[^>]* required autofocus/);
+  assert.match(html, /<p class="form-error" id="passcode-error" role="alert" hidden><\/p>/);
+  assert.ok(html.includes(`<a href="/login?next=%2Fa%2F${ID}%2Fraw">Sign in</a>`));
+  assert.ok(html.includes('<meta property="og:title" content="Protected artifact">'));
+  assert.ok(html.includes(`<meta property="og:image" content="https://artifact.example.com/a/${ID}/og.png?v=abc">`));
+  assert.ok(html.includes(`<meta property="og:url" content="https://artifact.example.com/a/${ID}">`));
+  assert.ok(!html.includes('<script'), 'works without JavaScript');
+});
+
+test('renderPasscodePage escapes the error and keeps action and sign-in links local', () => {
+  const html = renderPasscodePage({ assetVersion: '1', action: 'https://evil.example/x', loginUrl: '//evil.example', error: HOSTILE });
+  assertPage(html);
+  assertNoRawHostile(html);
+  assert.match(html, /action="\/"/);
+  assert.match(html, /<a href="\/">Sign in<\/a>/);
+  assert.match(html, /aria-invalid="true"/);
+  assert.match(html, /<p class="form-error" id="passcode-error" role="alert">&lt;\/script&gt;/);
+});
+
+test('share panel texts for every visibility/passcode combination; viewer.js uses the same wording', () => {
+  const src = asset('viewer.js');
+  const m = src.match(/ {2}function shareTexts\(shared, passcode\) \{[\s\S]*?\n {2}\}\n/);
+  assert.ok(m, 'viewer.js defines shareTexts');
+  const clientShareTexts = vm.runInNewContext(`(${m[0].trim()})`);
+  for (const shared of [false, true]) {
+    for (const passcode of [false, true]) {
+      assert.deepEqual({ ...clientShareTexts(shared, passcode) }, shareTexts(shared, passcode), `shared=${shared} passcode=${passcode}`);
+      const data = viewerData();
+      data.artifact.visibility = shared ? 'link' : 'private';
+      data.artifact.hasPasscode = passcode;
+      const html = renderViewerPage({ assetVersion: '1', data });
+      assertPage(html);
+      const t = shareTexts(shared, passcode);
+      assert.ok(html.includes(`title="${t.button}"`), 'share button title');
+      assert.ok(html.includes(`<span class="vis-desc" id="vis-desc-link">${t.linkDesc}</span>`));
+      assert.ok(html.includes(`<span class="vis-desc" id="pc-desc">${t.passcode}</span>`));
+      assert.ok(html.includes(`<p class="share-hint" id="share-hint">${t.hint}</p>`));
+      assert.ok(html.includes(`<div class="pc-box${passcode ? ' is-on' : ''}" id="pc-box">`));
+      assert.ok(html.includes(`id="pc-set" type="button">${passcode ? 'Change' : 'Set'}</button>`));
+      assert.ok(html.includes(`id="pc-remove" type="button"${passcode ? '' : ' hidden'}>Remove</button>`));
+      assert.match(html, /<form class="pc-form" id="pc-form" hidden novalidate>/);
+      assert.match(html, /<input class="input input-sm" id="pc-input" type="text" autocomplete="off"/);
+    }
+  }
+  assert.equal(shareTexts(true, true).icon, 'key');
+  assert.equal(shareTexts(true, false).icon, 'globe');
+  assert.equal(shareTexts(false, true).icon, 'lock');
+  // Link viewers never see any of it.
+  const viewer = renderViewerPage({ assetVersion: '1', data: { ...linkViewerData(), artifact: { ...viewerData().artifact, hasPasscode: true } } });
+  assert.ok(!viewer.includes('pc-box') && !viewer.includes('>Passcode<') && !viewer.includes('id="pc-'));
 });
 
 // ---------------------------------------------------------------- error

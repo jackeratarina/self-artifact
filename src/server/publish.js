@@ -6,6 +6,7 @@ import {
   decodeBase64, truncate, cleanText,
 } from './validate.js';
 import { resolveContentType, isHtmlType } from './mime.js';
+import { normalizePasscode, passcodeError, hashPasscode, verifyPasscode } from './passcode.js';
 
 const BODY_KEYS = new Set([
   'title', 'fallbackTitle', 'description', 'icon', 'visibility', 'label', 'entry', 'capabilities', 'files',
@@ -185,6 +186,7 @@ export async function createArtifact({ store, settings }, input) {
         icon: input.icon || '',
         visibility: input.visibility || 'private',
         capabilities: { db: input.capabilities?.db === true },
+        passcode: null,
         createdAt: now,
         updatedAt: now,
         epoch: 1,
@@ -248,11 +250,26 @@ export async function updateArtifact({ store, settings }, id, input) {
   });
 }
 
-const PATCH_KEYS = new Set(['title', 'description', 'icon', 'visibility', 'capabilities', 'revokeLinks']);
+const PATCH_KEYS = new Set(['title', 'description', 'icon', 'visibility', 'capabilities', 'revokeLinks', 'passcode']);
+
+/**
+ * `passcode` in a PATCH body: undefined (not given), null (remove: null or "") or the normalized
+ * passcode to set. Whitespace-only is an error, never a silent removal.
+ */
+function patchPasscode(body) {
+  if (!Object.hasOwn(body, 'passcode')) return undefined;
+  const v = body.passcode;
+  if (v === null || v === '') return null;
+  if (typeof v !== 'string') throw badRequest('passcode must be a string (or null to remove it)');
+  const pc = normalizePasscode(v);
+  const problem = passcodeError(pc);
+  if (problem) throw badRequest(problem);
+  return pc;
+}
 
 /**
  * PATCH /api/artifacts/<id> (no new version). A key given as null or an empty string clears the
- * field (title falls back to "Untitled").
+ * field (title falls back to "Untitled"; passcode is removed).
  */
 export async function patchArtifact({ store }, id, body) {
   rejectUnknownKeys(body, PATCH_KEYS);
@@ -270,14 +287,19 @@ export async function patchArtifact({ store }, id, body) {
     if (typeof body.revokeLinks !== 'boolean') throw badRequest('revokeLinks must be a boolean');
     revoke = body.revokeLinks;
   }
+  const passcode = patchPasscode(body);
+  // Hash outside the lock (scrypt is slow); used unless it is the passcode that is already set.
+  const record = typeof passcode === 'string' ? await hashPasscode(passcode) : null;
   return store.lock(id, async () => {
     const cur = store.get(id);
     if (!cur) throw notFound('artifact not found');
     const next = { ...cur, ...changes };
     if (caps) next.capabilities = { ...cur.capabilities, ...caps };
+    if (passcode === null) next.passcode = null;
+    else if (passcode !== undefined && !(cur.passcode && await verifyPasscode(cur.passcode, passcode))) next.passcode = record;
     if (revoke || (cur.visibility === 'link' && next.visibility === 'private')) next.epoch = cur.epoch + 1;
     const changed = revoke || next.epoch !== cur.epoch ||
-      ['title', 'description', 'icon', 'visibility'].some((k) => next[k] !== cur[k]) ||
+      ['title', 'description', 'icon', 'visibility', 'passcode'].some((k) => next[k] !== cur[k]) ||
       next.capabilities.db !== cur.capabilities.db;
     if (!changed) return cur;
     next.updatedAt = new Date().toISOString();

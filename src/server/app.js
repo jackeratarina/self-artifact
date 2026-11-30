@@ -8,6 +8,7 @@ import { Store } from './store.js';
 import { DbStore } from './db.js';
 import { createAuth } from './auth.js';
 import { createDbLimiter } from './ratelimit.js';
+import { createPasscodes } from './passcode.js';
 import {
   HttpError, parseTarget, applyPageHeaders, applyContentHeaders, send, sendJson, jsonError, HTML_NO_STORE,
 } from './http.js';
@@ -56,12 +57,14 @@ export function createApp(config) {
   const db = new DbStore({ store, limits: settings.limits, logger });
   const auth = createAuth(settings);
   const dbLimiter = createDbLimiter(settings.rateLimits);
+  const passcodes = createPasscodes(settings, auth, logger);
   const app = {
     settings,
     store,
     db,
     auth,
     dbLimiter,
+    passcodes,
     logger,
     version: VERSION,
     assetsDir: settings.assetsDir ? path.resolve(settings.assetsDir) : DEFAULT_ASSETS_DIR,
@@ -70,6 +73,7 @@ export function createApp(config) {
     auth.limiter.sweep();
     auth.loginBudget.sweep();
     dbLimiter.sweep();
+    passcodes.sweep();
   }, 60_000);
   sweeper.unref();
 

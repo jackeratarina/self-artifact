@@ -82,7 +82,7 @@ export async function startFakeServer({ token = FAKE_TOKEN, publicUrl } = {}) {
   const summary = (a) => ({
     id: a.id, title: a.title, description: a.description, icon: a.icon, visibility: a.visibility,
     capabilities: { ...a.capabilities }, createdAt: a.createdAt, updatedAt: a.updatedAt, latest: a.latest,
-    versionCount: a.versions.length, size: latestOf(a)?.size ?? 0, url: urlOf(a),
+    versionCount: a.versions.length, size: latestOf(a)?.size ?? 0, url: urlOf(a), hasPasscode: Boolean(a.passcode),
   });
   const detail = (a) => {
     const d = {
@@ -99,6 +99,19 @@ export async function startFakeServer({ token = FAKE_TOKEN, publicUrl } = {}) {
     if (v !== 'private' && v !== 'link') throw new HttpError(400, 'bad_request', 'visibility must be "private" or "link"');
     if (a.visibility === 'link' && v === 'private') a.epoch += 1;
     a.visibility = v;
+  }
+
+  // Like the server: NFC + trim, then 6-128 code points without control characters; null or ""
+  // removes it (→ null). The value is kept on the artifact (for tests) but never returned.
+  function checkPasscode(value) {
+    if (value === null || value === '') return null;
+    if (typeof value !== 'string') throw new HttpError(400, 'bad_request', 'passcode must be a string');
+    const code = value.normalize('NFC').trim();
+    // eslint-disable-next-line no-control-regex
+    if (/[\u0000-\u001f\u007f-\u009f]/.test(code)) throw new HttpError(400, 'bad_request', 'passcode must not contain control characters');
+    const n = [...code].length;
+    if (n < 6 || n > 128) throw new HttpError(400, 'bad_request', 'passcode must be 6 to 128 characters');
+    return code;
   }
 
   function publish(existing, body) {
@@ -143,7 +156,7 @@ export async function startFakeServer({ token = FAKE_TOKEN, publicUrl } = {}) {
     const now = tick();
     const a = existing ?? {
       id: randomId(24), createdAt: now, epoch: 1, versions: [], blobs, description: '', icon: '',
-      visibility: 'private', capabilities: { db: false }, db: { rev: 0, collections: {} },
+      visibility: 'private', capabilities: { db: false }, db: { rev: 0, collections: {} }, passcode: null,
     };
     const version = (existing?.latest ?? 0) + 1;
     const fileList = [...set.values()].sort((x, y) => (x.path < y.path ? -1 : 1));
@@ -164,6 +177,7 @@ export async function startFakeServer({ token = FAKE_TOKEN, publicUrl } = {}) {
 
   function patch(a, body) {
     if (!isObject(body)) throw new HttpError(400, 'bad_request', 'expected a JSON object');
+    const passcode = body.passcode === undefined ? undefined : checkPasscode(body.passcode);
     if (body.title !== undefined) a.title = str(body.title) ?? 'Untitled';
     if (body.description !== undefined) a.description = str(body.description) ?? '';
     if (body.icon !== undefined) a.icon = str(body.icon) ?? '';
@@ -172,6 +186,7 @@ export async function startFakeServer({ token = FAKE_TOKEN, publicUrl } = {}) {
       if (!isObject(body.capabilities)) throw new HttpError(400, 'bad_request', 'capabilities must be an object');
       if (typeof body.capabilities.db === 'boolean') a.capabilities.db = body.capabilities.db;
     }
+    if (passcode !== undefined) a.passcode = passcode;
     if (body.revokeLinks) a.epoch += 1;
     a.updatedAt = tick();
     return detail(a);

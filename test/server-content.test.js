@@ -64,7 +64,7 @@ describe('viewer page access', () => {
     assert.equal(r.headers.get('cache-control'), 'no-store, no-transform');
     const d = r.data;
     assert.equal(d.isOwner, true);
-    assert.deepEqual(Object.keys(d.artifact).sort(), ['capabilities', 'createdAt', 'description', 'icon', 'id', 'latest', 'title',
+    assert.deepEqual(Object.keys(d.artifact).sort(), ['capabilities', 'createdAt', 'description', 'hasPasscode', 'icon', 'id', 'latest', 'title',
       'updatedAt', 'versionCount', 'visibility']);
     assert.equal(d.artifact.title, 'Owner view');
     assert.equal(d.artifact.latest, 2);

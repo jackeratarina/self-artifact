@@ -26,7 +26,8 @@ export const INSTRUCTIONS = 'Tools for the user\'s self-hosted artifact server (
   'wants an HTML page, report, dashboard, chart or small web app published or shared on their own server ' +
   '("publish this as a self-artifact", "put it on my artifact server", "give me a link I can open on my phone"): ' +
   'write the page to a local file, call publish_artifact and give the user the returned URL. Republish the same file_path to update the same URL. New artifacts are private; ' +
-  'update_artifact with visibility "link" shares them. Use list_artifacts / read_artifact to find and inspect ' +
+  'update_artifact with visibility "link" shares them, and its passcode can protect a shared link (viewers must ' +
+  'enter it). Use list_artifacts / read_artifact to find and inspect ' +
   'earlier artifacts, and artifact_data for a page\'s database.';
 
 // ------------------------------------------------------------------ tool definitions
@@ -146,9 +147,9 @@ export const TOOLS = [
     name: 'update_artifact',
     title: 'Update artifact settings',
     description: 'Change an artifact\'s metadata without publishing a new version: rename it (title, description, ' +
-      'icon), share it (visibility "link": anyone with the URL can view), make it private again (visibility ' +
-      '"private"; links shared earlier stop working), or turn the page database on or off (db). To change the ' +
-      'page itself, edit the file and call publish_artifact again.',
+      'icon), share it (visibility "link": anyone with the URL can view), protect a shared link with a passcode ' +
+      '(passcode), make it private again (visibility "private"; links shared earlier stop working), or turn the ' +
+      'page database on or off (db). To change the page itself, edit the file and call publish_artifact again.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -158,6 +159,14 @@ export const TOOLS = [
         icon: iconProp,
         visibility: { type: 'string', enum: ['private', 'link'], description: '"link": anyone with the URL can view; "private": only the owner.' },
         db: { type: 'boolean', description: 'Enable (true) or disable (false) the page database capability.' },
+        // No maxLength: the server counts code points (6-128), the validator here UTF-16 units.
+        passcode: {
+          type: 'string',
+          description: 'Set a passcode (6-128 characters) that everyone except the owner must enter before viewing ' +
+            'the artifact while it is shared with visibility "link" (on a private artifact it applies once it is ' +
+            'shared); "" removes it. The owner never needs it. It cannot be read back later, so tell the user the ' +
+            'passcode you set and suggest sending it separately from the link.',
+        },
       },
       required: ['url'],
       additionalProperties: false,
@@ -322,17 +331,24 @@ const summarize = (a) => ({
   latest: a.latest,
   versionCount: a.versionCount,
   db: Boolean(a.capabilities?.db),
+  hasPasscode: Boolean(a.hasPasscode),
   updatedAt: a.updatedAt,
 });
 
-const visibilityText = (v) => (v === 'link'
-  ? 'link — anyone with the URL can view it'
-  : `${q(v || 'private')} — only the owner can open it; update_artifact with visibility "link" shares it with anyone who has the URL`);
+const visibilityText = (v, hasPasscode) => {
+  const passcode = hasPasscode ? ' and the passcode' : '';
+  return v === 'link'
+    ? `link — anyone with the URL${passcode} can view it`
+    : `${q(v || 'private')} — only the owner can open it; update_artifact with visibility "link" shares it with anyone who has the URL${passcode}`;
+};
+
+// Older servers don't report hasPasscode: say nothing about it then.
+const passcodeText = (a) => (typeof a.hasPasscode === 'boolean' ? ` · passcode ${a.hasPasscode ? 'on' : 'off'}` : '');
 
 function describeDetail(a, v) {
   const lines = [`"${q(a.title || 'Untitled')}" — ${q(a.url)}`];
   const count = a.versionCount ?? a.versions?.length ?? 0;
-  lines.push(`id ${q(a.id)} · ${q(a.visibility)} · database ${a.capabilities?.db ? 'on' : 'off'} · ${plural(count, 'version')} (latest v${q(a.latest)}) · updated ${q(a.updatedAt)}`);
+  lines.push(`id ${q(a.id)} · ${q(a.visibility)} · database ${a.capabilities?.db ? 'on' : 'off'}${passcodeText(a)} · ${plural(count, 'version')} (latest v${q(a.latest)}) · updated ${q(a.updatedAt)}`);
   if (a.description) lines.push(`Description: ${q(a.description)}`);
   if (v) {
     const files = Array.isArray(v.files) ? v.files : [];
@@ -368,7 +384,7 @@ const HANDLERS = {
     else if (res.action === 'recreated') lines.push(`Published ${title} as a new artifact (v${version}); the artifact previously published from this file (${q(res.previousId)}) no longer exists, so the URL changed.`);
     else lines.push(`Published ${title} as a new artifact (v${version}).`);
     lines.push(`URL: ${q(res.url)}`);
-    lines.push(`Visibility: ${visibilityText(res.visibility)}`);
+    lines.push(`Visibility: ${visibilityText(res.visibility, res.result?.artifact?.hasPasscode === true)}`);
     lines.push(`Files in v${version}: ${res.files.slice(0, 50).map(q).join(', ')}${res.files.length > 50 ? `, … ${res.files.length - 50} more` : ''} (entry ${q(res.entry)}) · id ${q(res.id)}`);
     if (res.result?.artifact?.capabilities?.db) lines.push('Page database: on (window.artifact.db via <script src="_sa/runtime.js"></script>).');
     for (const w of res.warnings) lines.push(`Warning: ${q(w)}`);
@@ -393,7 +409,9 @@ const HANDLERS = {
     }
     const lines = [`${plural(Number(total) || 0, 'artifact')}${args.query ? ` matching "${q(args.query)}"` : ''}, most recently updated first:`];
     for (const a of items) {
-      lines.push(`- "${q(a.title || 'Untitled')}" — ${q(a.url)} · ${q(a.visibility)} · v${q(a.latest)} · updated ${q(a.updatedAt)}${a.capabilities?.db ? ' · db' : ''}`);
+      const shared = a.visibility === 'link';
+      const visibility = `${q(a.visibility)}${shared && a.hasPasscode === true ? '+passcode' : ''}`;
+      lines.push(`- "${q(a.title || 'Untitled')}" — ${q(a.url)} · ${visibility} · v${q(a.latest)} · updated ${q(a.updatedAt)}${a.capabilities?.db ? ' · db' : ''}${!shared && a.hasPasscode === true ? ' · passcode' : ''}`);
     }
     if (total > items.length) lines.push(`(showing ${items.length} of ${total}; use query or limit to narrow down)`);
     return textResult(lines.join('\n'), { artifacts: items.map(summarize), total });
@@ -444,15 +462,25 @@ const HANDLERS = {
     const fields = {};
     for (const key of ['title', 'description', 'icon', 'visibility']) if (args[key] !== undefined) fields[key] = args[key];
     if (args.db !== undefined) fields.capabilities = { db: args.db };
-    if (!Object.keys(fields).length) throw new ToolInputError('nothing to update: pass at least one of title, description, icon, visibility or db');
+    // The server checks the passcode (6-128 code points after NFC + trim); "" removes it.
+    if (args.passcode !== undefined) fields.passcode = args.passcode === '' ? null : args.passcode;
+    if (!Object.keys(fields).length) throw new ToolInputError('nothing to update: pass at least one of title, description, icon, visibility, db or passcode');
     const { client } = loadContext({ env, signal });
     const a = await artifactCall(id, () => client.patchArtifact(id, fields));
     const lines = [
       `Updated "${q(a.title || 'Untitled')}".`,
       `URL: ${q(a.url)}`,
-      `Visibility: ${visibilityText(a.visibility)}`,
+      `Visibility: ${visibilityText(a.visibility, a.hasPasscode === true)}`,
       `Page database: ${a.capabilities?.db ? 'on' : 'off'}`,
     ];
+    if (typeof a.hasPasscode === 'boolean') {
+      let line = `Passcode: ${a.hasPasscode ? 'on' : 'off'}`;
+      if (a.hasPasscode && a.visibility !== 'link') line += ' (it applies once the artifact is shared with visibility "link")';
+      if (a.hasPasscode && typeof fields.passcode === 'string') {
+        line += '. It cannot be read back: tell the user the passcode you set and suggest sending it separately from the link.';
+      }
+      lines.push(line);
+    }
     return textResult(lines.join('\n'), summarize(a));
   },
 

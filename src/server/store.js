@@ -8,6 +8,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { ID_RE, SHA256_RE, VISIBILITIES, pathError, randomId } from './validate.js';
 import { isPlainObject } from './http.js';
+import { normalizePasscodeRecord } from './passcode.js';
 
 /** Per-key async mutex: run(key, fn) executes fn after all earlier fns for the same key. */
 export class KeyedLock {
@@ -82,6 +83,23 @@ function normalizeVersion(v, i) {
   };
 }
 
+/**
+ * On disk, a link-shared artifact with a passcode has visibility "link+passcode", not "link":
+ * builds before 0.5.0 ignore `passcode` but turn any visibility they don't know into "private",
+ * so running an older build fails closed (owner-only) instead of opening the artifact.
+ */
+export const DISK_LINK_WITH_PASSCODE = 'link+passcode';
+
+/** The meta as written to meta.json (see DISK_LINK_WITH_PASSCODE). */
+export function metaForDisk(meta) {
+  return meta.visibility === 'link' && meta.passcode ? { ...meta, visibility: DISK_LINK_WITH_PASSCODE } : meta;
+}
+
+function visibilityFromDisk(raw, passcode) {
+  if (raw === DISK_LINK_WITH_PASSCODE) return passcode ? 'link' : 'private'; // no record: fail closed
+  return VISIBILITIES.has(raw) ? raw : 'private';
+}
+
 /** Validate a meta.json read from disk; throws on anything structurally wrong. */
 export function normalizeMeta(raw, dirName) {
   if (!isPlainObject(raw)) fail('meta.json is not an object');
@@ -92,13 +110,15 @@ export function normalizeMeta(raw, dirName) {
     if (versions[i].version === versions[i - 1].version) fail('meta.json has duplicate version numbers');
   }
   const caps = isPlainObject(raw.capabilities) ? raw.capabilities : {};
+  const passcode = normalizePasscodeRecord(raw.passcode); // throws on a damaged record (fail closed)
   return {
     id: raw.id,
     title: str(raw.title, 'title', 'Untitled') || 'Untitled',
     description: str(raw.description ?? '', 'description'),
     icon: str(raw.icon ?? '', 'icon'),
-    visibility: VISIBILITIES.has(raw.visibility) ? raw.visibility : 'private',
+    visibility: visibilityFromDisk(raw.visibility, passcode),
     capabilities: { db: caps.db === true },
+    passcode,
     createdAt: str(raw.createdAt, 'createdAt'),
     updatedAt: str(raw.updatedAt, 'updatedAt'),
     epoch: Number.isInteger(raw.epoch) && raw.epoch >= 1 ? raw.epoch : 1,
@@ -201,7 +221,7 @@ export class Store {
   }
 
   async saveMeta(meta) {
-    await writeFileAtomic(path.join(this.dir(meta.id), 'meta.json'), JSON.stringify(meta, null, 2) + '\n');
+    await writeFileAtomic(path.join(this.dir(meta.id), 'meta.json'), JSON.stringify(metaForDisk(meta), null, 2) + '\n');
     this.metas.set(meta.id, meta);
   }
 

@@ -1,4 +1,4 @@
-/* self-artifact: viewer shell — versions, share, rename, delete. Data comes from #sa-data. */
+/* self-artifact: viewer shell — versions, share, passcode, rename, delete. Data comes from #sa-data. */
 (function () {
   'use strict';
 
@@ -40,25 +40,56 @@
 
   SA.popover(shareBtn, sharePanel, {
     initialFocus: () => radios.find((r) => r.checked) || radios[0],
-    onClose: () => setStatus(''),
+    onClose: () => {
+      setStatus('');
+      closePasscodeForm(false);
+    },
   });
 
   function setStatus(text, kind) {
     clearTimeout(statusTimer);
     shareStatus.textContent = text;
     shareStatus.className = 'share-status' + (kind ? ' is-' + kind : '');
-    if (kind === 'ok') statusTimer = setTimeout(() => setStatus(''), 2500);
+    if (kind === 'ok') statusTimer = setTimeout(() => setStatus(''), text.length > 40 ? 7000 : 2500);
+  }
+
+  // Same wording as shareTexts() in src/web/pages.js.
+  function shareTexts(shared, passcode) {
+    return {
+      button: shared ? (passcode ? 'Anyone with the link and the passcode can view' : 'Anyone with the link can view') : 'Private — only you',
+      icon: shared ? (passcode ? 'key' : 'globe') : 'lock',
+      linkDesc: passcode ? 'Can view the latest version after entering the passcode' : 'Can view the latest version, no sign-in needed',
+      passcode: passcode ? (shared ? 'On: viewers must enter it' : 'On: needed once you share the link') : 'Off',
+      hint: shared
+        ? (passcode
+          ? 'Anyone with the link and the passcode can view the latest version. Send the passcode separately from the link. To shut out people who know it, change it or switch back to Private.'
+          : 'Anyone with the link can view the latest version. Switch back to Private to revoke access.')
+        : (passcode
+          ? 'Only you can open this link. Once you share it, viewers will need the passcode.'
+          : 'Only you can open this link. Others are asked to sign in.'),
+    };
   }
 
   function reflectVisibility() {
     const shared = art.visibility === 'link';
+    const passcode = art.hasPasscode === true;
+    const t = shareTexts(shared, passcode);
     for (const r of radios) r.checked = r.value === (shared ? 'link' : 'private');
     shareBtn.classList.toggle('is-shared', shared);
-    shareBtn.title = shared ? 'Anyone with the link can view' : 'Private — only you';
-    shareBtn.querySelector('.share-icon').replaceChildren(SA.icon(shared ? 'globe' : 'lock'));
-    $('share-hint').textContent = shared
-      ? 'Anyone with the link can view the latest version. Switch back to Private to revoke access.'
-      : 'Only you can open this link. Others are asked to sign in.';
+    shareBtn.title = t.button;
+    shareBtn.querySelector('.share-icon').replaceChildren(SA.icon(t.icon));
+    $('vis-desc-link').textContent = t.linkDesc;
+    $('pc-desc').textContent = t.passcode;
+    $('pc-box').classList.toggle('is-on', passcode);
+    $('pc-set').textContent = passcode ? 'Change' : 'Set';
+    $('pc-remove').hidden = !passcode || !$('pc-form').hidden;
+    $('share-hint').textContent = t.hint;
+  }
+
+  function applyResult(res) {
+    if (!res) return;
+    if (typeof res.visibility === 'string') art.visibility = res.visibility;
+    if (typeof res.hasPasscode === 'boolean') art.hasPasscode = res.hasPasscode;
   }
 
   async function setVisibility(value) {
@@ -68,9 +99,10 @@
     setStatus('Saving…', 'saving');
     try {
       const res = await SA.api('PATCH', apiUrl, { visibility: value });
-      art.visibility = res && res.visibility ? res.visibility : value;
+      art.visibility = value;
+      applyResult(res);
       reflectVisibility();
-      setStatus(art.visibility === 'link' ? 'Link sharing is on' : 'Now private', 'ok');
+      setStatus(art.visibility === 'link' ? (art.hasPasscode ? 'Link sharing is on, with the passcode' : 'Link sharing is on') : 'Now private', 'ok');
     } catch (err) {
       if (err && err.status === 401) return;
       reflectVisibility();
@@ -87,10 +119,90 @@
     });
   }
 
+  // ---------------------------------------------------------- passcode
+
+  const pcForm = $('pc-form');
+  const pcInput = $('pc-input');
+  const pcSet = $('pc-set');
+  const pcRemove = $('pc-remove');
+  const pcSave = $('pc-save');
+
+  function openPasscodeForm() {
+    pcForm.hidden = false;
+    pcSet.hidden = true;
+    pcRemove.hidden = true;
+    pcInput.value = '';
+    pcInput.removeAttribute('aria-invalid');
+    pcInput.focus();
+  }
+
+  // The passcode is never kept in the page once the form closes.
+  function closePasscodeForm(restoreFocus) {
+    const wasOpen = !pcForm.hidden;
+    pcForm.hidden = true;
+    pcInput.value = '';
+    pcInput.removeAttribute('aria-invalid');
+    pcSet.hidden = false;
+    pcRemove.hidden = art.hasPasscode !== true;
+    if (wasOpen && restoreFocus) pcSet.focus();
+  }
+
+  function setPasscodeBusy(busy) {
+    for (const el of [pcInput, pcSave, $('pc-cancel'), pcSet, pcRemove, ...radios]) el.disabled = busy;
+  }
+
+  async function savePasscode(value) {
+    if (saving) return;
+    saving = true;
+    setPasscodeBusy(true);
+    setStatus('Saving…', 'saving');
+    const removing = value === null;
+    let done = false;
+    try {
+      const res = await SA.api('PATCH', apiUrl, { passcode: value });
+      art.hasPasscode = !removing;
+      applyResult(res);
+      closePasscodeForm(false);
+      reflectVisibility();
+      setStatus(removing ? 'Passcode removed'
+        : 'Passcode saved. It can\'t be shown again, so send it now, separately from the link.', 'ok');
+      done = true;
+    } catch (err) {
+      if (err && err.status === 401) return;
+      if (!removing) pcInput.setAttribute('aria-invalid', 'true');
+      setStatus((err && err.message) || "Couldn't update the passcode.", 'error');
+    } finally {
+      saving = false;
+      setPasscodeBusy(false);
+      if (done) pcSet.focus();
+      else if (!pcForm.hidden) pcInput.focus();
+    }
+  }
+
+  pcSet.addEventListener('click', openPasscodeForm);
+  $('pc-cancel').addEventListener('click', () => {
+    closePasscodeForm(true);
+    setStatus('');
+  });
+  pcRemove.addEventListener('click', () => savePasscode(null));
+  pcForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const value = pcInput.value.normalize('NFC').trim();
+    const n = Array.from(value).length;
+    if (n < 6 || n > 128) {
+      pcInput.setAttribute('aria-invalid', 'true');
+      setStatus(n < 6 ? 'Use at least 6 characters.' : 'Use at most 128 characters.', 'error');
+      pcInput.focus();
+      return;
+    }
+    savePasscode(value);
+  });
+
   async function copyLink() {
     const ok = await SA.copyText(data.shareUrl);
     if (ok) {
-      SA.toast(art.visibility === 'link' ? 'Link copied' : 'Link copied. It is private, so only you can open it.');
+      SA.toast(art.visibility !== 'link' ? 'Link copied. It is private, so only you can open it.'
+        : art.hasPasscode ? 'Link copied. Viewers also need the passcode.' : 'Link copied');
     } else {
       SA.toast('Copy failed. Select the link and copy it manually.', 'error');
       if (!sharePanel.hidden) shareUrlInput.select();

@@ -55,6 +55,62 @@ async function withArtifact(id, fn) {
 
 const titleOf = (a) => (a?.title ? `"${a.title}"` : a?.id || 'artifact');
 
+/** "link+passcode" for a shared artifact with a passcode, else its visibility. */
+const visibilityOf = (a) => (a?.visibility === 'link' && a?.hasPasscode === true ? 'link+passcode' : a?.visibility || '');
+
+// ---------------------------------------------------------------- passcodes
+
+const PASSCODE_MIN = 6;
+const PASSCODE_MAX = 128; // Unicode code points, like the server
+const PASSCODE_FLAGS = { string: ['passcode'], negatable: ['passcode'] };
+const isControl = (c) => c <= 0x1f || (c >= 0x7f && c <= 0x9f); // C0, DEL, C1
+const normalizePasscode = (s) => String(s ?? '').normalize('NFC').trim();
+
+/**
+ * `--passcode CODE`, `--passcode -` (stdin, or a hidden prompt asked twice) or `--no-passcode`
+ * → the value for PATCH: undefined (not given), null (remove) or the normalized passcode.
+ * Checked like the server checks it, before any request; the passcode is never printed.
+ */
+async function passcodeField(argv, flags) {
+  // parseArgs keeps only the last of the two forms: refuse the combination instead.
+  const end = argv.indexOf('--');
+  const options = end === -1 ? argv : argv.slice(0, end);
+  if (options.includes('--no-passcode') && options.some((a) => a === '--passcode' || a.startsWith('--passcode='))) {
+    throw new UsageError('--passcode and --no-passcode cannot be combined');
+  }
+  if (flags.passcode === undefined) return undefined;
+  if (flags.passcode === false) return null;
+
+  let code;
+  if (flags.passcode === '-') {
+    const none = 'no passcode given (pipe it on stdin or type it at the prompt; --no-passcode removes it)';
+    if (!process.stdin.isTTY) {
+      code = normalizePasscode((await readStdin()).split(/\r?\n/).find((line) => line.trim()));
+      if (!code) throw new UsageError(none);
+    } else {
+      code = normalizePasscode(await promptHidden('Passcode: '));
+      if (!code) throw new UsageError(none);
+      if (normalizePasscode(await promptHidden('Repeat passcode: ')) !== code) {
+        throw new UsageError('the two passcodes do not match — nothing was changed');
+      }
+    }
+  } else {
+    code = normalizePasscode(flags.passcode);
+    if (!code) throw new UsageError('the passcode is empty — use --no-passcode to remove it');
+  }
+  const points = [...code];
+  if (points.some((c) => isControl(c.codePointAt(0)))) throw new UsageError('the passcode must not contain control characters');
+  if (points.length < PASSCODE_MIN || points.length > PASSCODE_MAX) {
+    throw new UsageError(`the passcode must be ${PASSCODE_MIN} to ${PASSCODE_MAX} characters (got ${points.length})`);
+  }
+  return code;
+}
+
+/** What to say after a passcode was set (never the passcode itself). */
+const passcodeSetNote = (a) => (a.visibility === 'link'
+  ? 'Passcode set — send it separately from the link (it can\'t be shown again).'
+  : 'Passcode set — it applies once the artifact is shared; send it separately from the link (it can\'t be shown again).');
+
 // ---------------------------------------------------------------- login / logout / status
 
 export async function login(argv, env) {
@@ -194,7 +250,7 @@ export async function publish(argv, env) {
   if (res.action === 'created') out(`Created new artifact ${titleOf(res)}`);
   else if (res.action === 'recreated') out(`Artifact ${res.previousId} no longer exists — created new artifact ${titleOf(res)}`);
   else out(`Updated ${titleOf(res)}`);
-  out(`Published v${res.version} · ${res.visibility} · ${res.url}`);
+  out(`Published v${res.version} · ${visibilityOf({ visibility: res.visibility, hasPasscode: res.result?.artifact?.hasPasscode })} · ${res.url}`);
   return 0;
 }
 
@@ -219,7 +275,7 @@ export async function list(argv, env) {
   }
   const clip = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
   const rows = items.map((a) => [
-    clip(a.title || 'Untitled', 40), a.visibility || '', `v${a.latest ?? '?'}`, formatDate(a.updatedAt), a.url || a.id,
+    clip(a.title || 'Untitled', 40), visibilityOf(a), `v${a.latest ?? '?'}`, formatDate(a.updatedAt), a.url || a.id,
   ]);
   const header = ['TITLE', 'VISIBILITY', 'VER', 'UPDATED', 'URL'];
   const widths = header.map((h, i) => Math.max(h.length, ...rows.map((r) => r[i].length)));
@@ -245,7 +301,11 @@ export async function info(argv, env) {
   const rows = [
     ['URL', a.url],
     ['ID', a.id],
-    ['Visibility', a.visibility === 'link' ? 'link (anyone with the URL can view)' : `${a.visibility || 'private'} (only you)`],
+    ['Visibility', a.visibility === 'link'
+      ? `link (anyone with the URL${a.hasPasscode === true ? ' and the passcode' : ''} can view)`
+      : `${a.visibility || 'private'} (only you)`],
+    // Older servers don't report hasPasscode: no row then.
+    ['Passcode', typeof a.hasPasscode === 'boolean' ? (a.hasPasscode ? 'on (link viewers must enter it)' : 'off') : undefined],
     ['Database', a.capabilities?.db ? 'on' : 'off'],
     ['Icon', a.icon],
     ['Description', a.description],
@@ -305,33 +365,47 @@ export async function read(argv, env) {
 // ---------------------------------------------------------------- share / edit / delete / open
 
 export async function share(argv, env) {
-  const { flags, positionals } = parse('share', argv, { boolean: ['private', 'json'] });
-  expectPositionals(positionals, { min: 1, max: 1, usage: 'self-artifact share <id|url> [--private]' });
+  const usage = 'self-artifact share <id|url> [--private] [--passcode CODE | --no-passcode]';
+  const { flags, positionals } = parse('share', argv, { ...PASSCODE_FLAGS, boolean: ['private', 'json'] });
+  expectPositionals(positionals, { min: 1, max: 1, usage });
   const id = requireRef(positionals[0]);
+  const passcode = await passcodeField(argv, flags);
   const { client } = loadContext({ env });
   const visibility = flags.private ? 'private' : 'link';
-  const a = await withArtifact(id, () => client.patchArtifact(id, { visibility }));
+  const fields = passcode === undefined ? { visibility } : { visibility, passcode };
+  const a = await withArtifact(id, () => client.patchArtifact(id, fields));
   if (flags.json) {
     printJson(a);
     return 0;
   }
-  if (visibility === 'link') out(`Shared ${titleOf(a)} — anyone with the link can view it:`);
-  else out(`${titleOf(a)} is private — only you can view it (earlier share links stop working):`);
+  if (visibility === 'link') {
+    out(`Shared ${titleOf(a)} — anyone with the link${a.hasPasscode === true ? ' and the passcode' : ''} can view it:`);
+  } else {
+    out(`${titleOf(a)} is private — only you can view it (earlier share links stop working):`);
+  }
   out(a.url);
+  if (passcode === null) out('Passcode removed.');
+  else if (passcode !== undefined) out(passcodeSetNote(a));
+  else if (visibility === 'private' && a.hasPasscode === true) out('It has a passcode, which applies once it is shared.');
   return 0;
 }
 
 export async function edit(argv, env) {
-  const usage = 'self-artifact edit <id|url> [--title T] [--description D] [--icon I] [--db | --no-db]';
+  const usage = 'self-artifact edit <id|url> [--title T] [--description D] [--icon I] [--db | --no-db] [--passcode CODE | --no-passcode]';
   const { flags, positionals } = parse('edit', argv, {
-    string: ['title', 'description', 'icon'], boolean: ['db', 'json'], negatable: ['db'],
+    string: ['title', 'description', 'icon', ...PASSCODE_FLAGS.string], boolean: ['db', 'json'],
+    negatable: ['db', ...PASSCODE_FLAGS.negatable],
   });
   expectPositionals(positionals, { min: 1, max: 1, usage });
   const id = requireRef(positionals[0]);
   const fields = {};
   for (const key of ['title', 'description', 'icon']) if (flags[key] !== undefined) fields[key] = flags[key];
   if (flags.db !== undefined) fields.capabilities = { db: flags.db };
-  if (!Object.keys(fields).length) throw new UsageError('nothing to change — pass --title, --description, --icon, --db or --no-db');
+  if (!Object.keys(fields).length && flags.passcode === undefined) {
+    throw new UsageError('nothing to change — pass --title, --description, --icon, --db, --no-db, --passcode or --no-passcode');
+  }
+  const passcode = await passcodeField(argv, flags);
+  if (passcode !== undefined) fields.passcode = passcode;
   const { client } = loadContext({ env });
   const a = await withArtifact(id, () => client.patchArtifact(id, fields));
   if (flags.json) {
@@ -340,6 +414,8 @@ export async function edit(argv, env) {
   }
   out(`Updated ${titleOf(a)} · ${a.url}`);
   if (flags.db !== undefined) out(`Page database ${a.capabilities?.db ? 'enabled' : 'disabled'}`);
+  if (passcode === null) out('Passcode removed.');
+  else if (passcode !== undefined) out(passcodeSetNote(a));
   return 0;
 }
 

@@ -1,17 +1,22 @@
-// HTML routes (/, /login, /a/<id>, /a/<id>/raw, /a/<id>/og.png), static assets, favicon, health check.
+// HTML routes (/, /login, /a/<id>, /a/<id>/raw, /a/<id>/og.png), the passcode form (POST /a/<id>,
+// POST /a/<id>/raw), static assets, favicon, health check.
 import crypto from 'node:crypto';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import * as pages from '../web/pages.js';
-import { notFound, methodNotAllowed, send, redirect, escapeHtml, HTML_NO_STORE } from './http.js';
+import {
+  HttpError, notFound, methodNotAllowed, send, redirect, escapeHtml, readBody, mediaType, HTML_NO_STORE,
+} from './http.js';
 import { ID_RE, VERSION_RE } from './validate.js';
 import { contentUrl } from './tokens.js';
 import { ASSET_TYPES } from './mime.js';
 import { rateLimited } from './auth.js';
 import { renderCard } from './og/card.js';
+import { normalizePasscode } from './passcode.js';
 
 const ASSET_RE = /^[a-z0-9][a-z0-9._-]*\.(css|js|svg|png|ico|woff2)$/;
 const VIEWER_RE = /^\/a\/([^/]+)(\/|\/raw|\/og\.png)?$/;
+const PASSCODE_BODY_BYTES = 4 * 1024;
 
 // The agent guide at /skill.md: skills/self-artifact/SKILL.md (a Claude Code skill file) with its
 // example server URL replaced by this server's PUBLIC_URL. Public on purpose: instructions, no secrets.
@@ -114,6 +119,7 @@ function viewerData(app, meta, ver, k, isOwner) {
       description: meta.description,
       icon: meta.icon,
       visibility: meta.visibility,
+      hasPasscode: Boolean(meta.passcode),
       capabilities: { ...meta.capabilities },
       createdAt: meta.createdAt,
       updatedAt: meta.updatedAt,
@@ -139,35 +145,52 @@ const CARD_DATE = new Intl.DateTimeFormat('en-GB', {
 const PREVIEW_CACHE_MAX = 64;
 const previewCache = new Map(); // key → { png, etag }, least recently used first
 
+function hostOf(app) {
+  try {
+    return new URL(app.settings.publicUrl).host;
+  } catch {
+    return ''; // validated at startup
+  }
+}
+
+function cardPreview(card, details) {
+  const key = JSON.stringify(card);
+  const hash = crypto.createHash('sha256').update(key).digest('base64url').slice(0, 16);
+  return { card, key, hash, details };
+}
+
 /** What the card shows, plus a short hash of it for the og:image URL and the ETag. */
 export function previewOf(app, meta) {
   const latest = meta.versions[meta.versions.length - 1];
   const parts = [`Updated ${CARD_DATE.format(new Date(latest.createdAt))}`, `Version ${latest.version}`];
   if (latest.files.length > 1) parts.push(`${latest.files.length} files`);
   const details = parts.join(' · ');
-  let host = '';
-  try {
-    host = new URL(app.settings.publicUrl).host;
-  } catch { /* validated at startup */ }
-  const card = {
-    title: meta.title, description: meta.description || '', details, host,
+  return cardPreview({
+    title: meta.title, description: meta.description || '', details, host: hostOf(app),
     tint: pages.tintIndex(meta.id), initial: pages.initialOf(meta.title),
-  };
-  const key = JSON.stringify(card);
-  const hash = crypto.createHash('sha256').update(key).digest('base64url').slice(0, 16);
-  return { card, key, hash, details };
+  }, details);
+}
+
+/** The card everyone but the owner gets for a passcode-protected artifact: nothing from the artifact. */
+export function lockedPreviewOf(app, meta) {
+  const details = 'Passcode required';
+  return cardPreview({
+    title: 'Protected artifact', description: 'Ask the person who shared it for the passcode.', details,
+    host: hostOf(app), tint: pages.tintIndex(meta.id), initial: '', lock: true,
+  }, details);
 }
 
 /**
  * GET /a/<id>/og.png: the card for link previews. Owner always; others only while the artifact is
- * shared by link (a private artifact's title never reaches link crawlers).
+ * shared by link (a private artifact's title never reaches link crawlers), and only the generic
+ * "protected" card while it has a passcode (crawlers never have the unlock cookie anyway).
  */
 function previewImage(app, req, res, ctx, id) {
   const ident = ctx.identity();
   if (ident.retryAfter > 0) throw rateLimited(ident.retryAfter);
   const meta = app.store.get(id);
   if (!meta || (!ident.owner && meta.visibility !== 'link')) throw notFound('This artifact does not exist or is not shared.');
-  const { card, key, hash } = previewOf(app, meta);
+  const { card, key, hash } = !ident.owner && meta.passcode ? lockedPreviewOf(app, meta) : previewOf(app, meta);
   let entry = previewCache.get(key);
   if (entry) {
     previewCache.delete(key); // move to the most recently used end
@@ -186,7 +209,7 @@ function previewImage(app, req, res, ctx, id) {
   send(res, 200, headers, entry.png);
 }
 
-function viewer(app, res, ctx, id, raw) {
+function viewer(app, req, res, ctx, id, raw) {
   const ident = ctx.identity();
   if (ident.retryAfter > 0) throw rateLimited(ident.retryAfter);
   const meta = app.store.get(id);
@@ -204,12 +227,71 @@ function viewer(app, res, ctx, id, raw) {
     k = 'o';
   } else {
     if (!meta || meta.visibility !== 'link') return loginRedirect(res, raw ? `/a/${id}/raw` : `/a/${id}`);
+    if (!app.passcodes.unlocked(req, meta)) return passcodePage(app, res, meta, raw);
     ver = meta.versions[meta.versions.length - 1];
     k = 'v';
   }
   if (raw) return redirect(res, 302, contentUrl(app.settings, meta, ver.version, k, ver.entry));
   const data = viewerData(app, meta, ver, k, ident.owner);
   return html(res, 200, pages.renderViewerPage({ assetVersion: app.version, data }));
+}
+
+// ------------------------------------------------------------------------- passcode
+
+const waitText = (sec) => (sec <= 60 ? 'a minute' : `${Math.ceil(sec / 60)} minutes`);
+
+/** The passcode form shown instead of a protected artifact. Reveals nothing about the artifact. */
+function passcodePage(app, res, meta, raw, { status = 200, error = null, headers = {} } = {}) {
+  const action = raw ? `/a/${meta.id}/raw` : `/a/${meta.id}`;
+  const base = app.settings.publicUrl;
+  return html(res, status, pages.renderPasscodePage({
+    assetVersion: app.version,
+    action,
+    error,
+    loginUrl: `/login?next=${encodeURIComponent(action)}`,
+    shareUrl: `${base}/a/${meta.id}`,
+    preview: { image: `${base}/a/${meta.id}/og.png?v=${lockedPreviewOf(app, meta).hash}` },
+  }), headers);
+}
+
+/**
+ * POST /a/<id> (or /a/<id>/raw) with a form field `passcode`. Right → unlock cookie + 303 back to
+ * the page; wrong → the form again (403), rate limited per client and per artifact (429), at most
+ * a few checks at once server-wide (503 when too many are queued).
+ */
+async function unlock(app, req, res, ctx, id, raw) {
+  const self = raw ? `/a/${id}/raw` : `/a/${id}`;
+  const ident = ctx.identity();
+  if (ident.retryAfter > 0) throw rateLimited(ident.retryAfter);
+  const meta = app.store.get(id);
+  if (ident.owner) return redirect(res, 303, self);
+  if (!meta || meta.visibility !== 'link') return redirect(res, 303, `/login?next=${encodeURIComponent(self)}`);
+  if (app.passcodes.unlocked(req, meta)) return redirect(res, 303, self); // no passcode (any more), or already in
+  if (mediaType(req) !== 'application/x-www-form-urlencoded') {
+    throw new HttpError(415, 'unsupported_media_type', 'Send the passcode with the form on this page.');
+  }
+  const buf = await readBody(req, PASSCODE_BODY_BYTES);
+  const input = new URLSearchParams(buf.toString('utf8')).get('passcode') ?? '';
+  if (normalizePasscode(input) === '') return passcodePage(app, res, meta, raw, { status: 400, error: 'Enter the passcode.' });
+  const result = await app.passcodes.attempt(req, meta, input);
+  if (result.reason === 'busy') {
+    return passcodePage(app, res, meta, raw, {
+      status: 503, error: 'The server is busy. Try again in a moment.', headers: { 'Retry-After': String(result.retryAfter) },
+    });
+  }
+  if (result.retryAfter > 0) {
+    const what = result.reason === 'attempts' ? 'Too many attempts' : 'Too many wrong passcodes';
+    return passcodePage(app, res, meta, raw, {
+      status: 429,
+      error: `${what}. Try again in ${waitText(result.retryAfter)}.`,
+      headers: { 'Retry-After': String(result.retryAfter) },
+    });
+  }
+  // 403, not 401: a 401 must carry WWW-Authenticate, and this is a form, not HTTP authentication.
+  if (!result.ok) return passcodePage(app, res, meta, raw, { status: 403, error: 'That passcode is not right.' });
+  // Signed over the meta the passcode was checked against: if it changed meanwhile, the cookie
+  // is simply not valid and the form shows again.
+  return redirect(res, 303, self, { 'Set-Cookie': app.passcodes.cookie(req, meta) });
 }
 
 export async function handlePage(app, req, res, ctx) {
@@ -235,7 +317,10 @@ export async function handlePage(app, req, res, ctx) {
 
   const viewerMatch = VIEWER_RE.exec(p);
   if (p !== '/' && p !== '/login' && !viewerMatch) throw notFound('There is nothing at this address.');
-  if (!isGet) throw methodNotAllowed(['GET', 'HEAD']);
+  const takesPasscode = Boolean(viewerMatch) && (viewerMatch[2] === undefined || viewerMatch[2] === '/raw');
+  if (!isGet && !(takesPasscode && req.method === 'POST')) {
+    throw methodNotAllowed(takesPasscode ? ['GET', 'HEAD', 'POST'] : ['GET', 'HEAD']);
+  }
 
   if (p === '/') {
     const ident = ctx.identity();
@@ -254,6 +339,7 @@ export async function handlePage(app, req, res, ctx) {
   if (!ID_RE.test(id)) throw notFound('This artifact does not exist or was deleted.');
   if (suffix === '/') return redirect(res, 301, `/a/${id}${ctx.search ? `?${ctx.search}` : ''}`);
   if (suffix === '/og.png') return previewImage(app, req, res, ctx, id);
-  return viewer(app, res, ctx, id, suffix === '/raw');
+  if (req.method === 'POST') return unlock(app, req, res, ctx, id, suffix === '/raw');
+  return viewer(app, req, res, ctx, id, suffix === '/raw');
 }
 

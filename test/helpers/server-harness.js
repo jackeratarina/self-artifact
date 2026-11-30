@@ -95,11 +95,16 @@ export function sessionKey(token = TOKEN, { password = '', secret = '' } = {}) {
   return crypto.createHmac('sha256', secret || token).update(`self-artifact:session:${fingerprint}`).digest();
 }
 
-/** Build a capability segment with a valid signature for arbitrary inputs. */
-export function forgeCap({ id, version, exp, k, epoch, token = TOKEN }) {
-  const sig = crypto.createHmac('sha256', contentKey(token)).update(`${id}/${version}/${exp}/${k}/${epoch}`)
+/** Build a capability segment with a valid signature for arbitrary inputs (`stamp`: passcode salt). */
+export function forgeCap({ id, version, exp, k, epoch, stamp = '', token = TOKEN }) {
+  const sig = crypto.createHmac('sha256', contentKey(token)).update(`${id}/${version}/${exp}/${k}/${epoch}${stamp ? `/${stamp}` : ''}`)
     .digest('base64url').slice(0, 32);
   return `${exp}.${k}.${sig}`;
+}
+
+/** Unlock-cookie key as derived by the server. */
+export function unlockKey(token = TOKEN, secret = '') {
+  return crypto.createHmac('sha256', secret || token).update('self-artifact:unlock').digest();
 }
 
 export function sessionCookieValue({ exp, token = TOKEN, password = '', secret = '' }) {

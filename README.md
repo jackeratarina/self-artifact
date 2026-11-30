@@ -11,7 +11,7 @@ and it works from any agent.
 
 - **Publish**: one `.html` file, a file plus supporting assets, or a whole directory (`index.html` + assets).
 - **Versions**: every publish is a new immutable version. The URL always shows the latest, and the owner can browse history.
-- **Private by default**: the owner signs in with a token. Sharing is one click ("Anyone with the link") or one tool call.
+- **Private by default**: the owner signs in with a token. Sharing is one click ("Anyone with the link") or one tool call, optionally behind a passcode.
 - **Sandboxed**: pages run in an opaque-origin sandbox and are served only from short-lived signed URLs. A page can't touch your session or the API.
 - **Agent-native**: a CLI, an MCP server (6 tools) and a Claude Code skill. Re-publishing the same path from either one updates the same artifact.
 - **Page database**: `<script src="_sa/runtime.js">` gives a page `window.artifact.db` for trackers, polls, shared checklists and similar.
@@ -82,8 +82,8 @@ self-artifact publish report.html                            # same file again �
 | `list [-q text]` | your artifacts, newest first |
 | `info <url\|id>` | metadata and version history |
 | `read <url\|id> [--version N] [--path P] [--out DIR [--force]]` | print a file or download a version |
-| `share <url\|id> [--private]` | anyone with the link / owner only |
-| `edit <url\|id> --title … --description … --icon … --db/--no-db` | change metadata |
+| `share <url\|id> [--private] [--passcode CODE\|- / --no-passcode]` | anyone with the link / owner only; set or remove the passcode |
+| `edit <url\|id> --title … --description … --icon … --db/--no-db --passcode …/--no-passcode` | change metadata |
 | `delete <url\|id> [--yes]` | delete permanently |
 | `open <url\|id>` | open in the browser |
 | `db <url\|id> collections\|list\|get\|set\|update\|add\|delete …` | read and write a page's database |
@@ -117,7 +117,7 @@ Then ask Claude for what you want, for example: *"make a dashboard of these numb
 publish it as a self-artifact"*. The MCP server provides these tools:
 
 - `publish_artifact`
-- `update_artifact` (share, unshare, rename)
+- `update_artifact` (share, unshare, passcode, rename)
 - `list_artifacts`
 - `read_artifact`
 - `delete_artifact`
@@ -176,6 +176,36 @@ Anyone who can open the page can read and write its database, so render stored v
 text. Limits: 64 KB per document and 2 MB per artifact by default, plus per-client request rate
 limits (writes 10/s, reads 30/s; a `429` rejects with `err.retryAfter`, and `subscribe` backs off).
 
+## Passcodes
+
+A shared artifact can also require a passcode (6 to 128 characters). Set it in the viewer under
+**Share → Passcode**, with `self-artifact share <url> --passcode -` (prompts for it, or reads it
+from stdin), or with `update_artifact { url, visibility: "link", passcode }`. While the artifact is
+shared, everyone except you sees a "This artifact is protected" form first. It names nothing about
+the artifact: no title, no description, no content. A correct passcode unlocks it in that browser
+for 7 days.
+
+- The passcode is stored only as a salted scrypt hash, so nobody can show it again, you included.
+  Send it separately from the link. To change it, set a new one.
+- Setting a new passcode locks out everyone who unlocked with the old one, and all earlier content
+  URLs stop working, yours included (just reload). Making the artifact private or revoking links
+  also ends every unlock, but people who know an unchanged passcode can enter it again once the
+  link works.
+- To avoid a moment where the page is shared without its passcode, set both in one step:
+  `share --passcode` and `update_artifact { visibility: "link", passcode }` do, or set the passcode
+  while the artifact is still private.
+- Wrong guesses are limited to 10 per 15 minutes per client and 50 per 15 minutes per artifact
+  across all clients, and every attempt counts against a per-client bucket. Someone with the link
+  can use up the per-artifact budget and pause passcode entry for 15 minutes (the server logs a
+  warning). Setting a new passcode starts a fresh budget. People who have already unlocked are not
+  affected.
+- The passcode applies to link sharing only. A private artifact stays owner-only, and you never
+  need the passcode yourself.
+- Link previews of a protected artifact show a generic "Protected artifact" card instead of the
+  title.
+- Downgrading to a release before 0.5.0 keeps protected artifacts owner-only rather than opening
+  them (they are stored as `link+passcode`).
+
 ## Link previews
 
 When you paste the link of a shared artifact into Slack, Zalo, Messenger, Telegram, Discord or
@@ -195,8 +225,9 @@ fonts (SIL Open Font License, `src/server/og/fonts/OFL.txt`).
   or password signs out every session. Cookie-authenticated writes need an `X-SA-CSRF` header,
   and the API never sends CORS headers.
 - **Rate limits.** Failed logins and bad tokens are limited to 10 per 15 min per client IP
-  (IPv6 per /64), and failed logins to 100 per 15 min overall. Page-database requests have
-  per-client and per-artifact token buckets.
+  (IPv6 per /64), and failed logins to 100 per 15 min overall. Wrong passcodes are limited per
+  artifact and client, and per artifact overall. Page-database requests have per-client and
+  per-artifact token buckets.
 - **Artifact content never runs with your origin's privileges.** It is served only under
   `/c/<id>/<version>/<exp>.<kind>.<sig>/…`, and every response carries
   `Content-Security-Policy: sandbox …` without `allow-same-origin`. A page, even opened in its own
@@ -204,11 +235,14 @@ fonts (SIL Open Font License, `src/server/og/fonts/OFL.txt`).
   browser may still attach the session cookie to requests the page makes, but those requests
   can't pass the CSRF check or read API responses. The owner's file-download API forces
   `attachment` + `octet-stream`.
-- **Content URLs are signed capabilities.** They are bound to the artifact, version and expiry
-  (24 h by default). A link viewer's URL dies as soon as the artifact goes private. The iframe and
+- **Content URLs are signed capabilities.** They are bound to the artifact, version, expiry
+  (24 h by default) and passcode. A link viewer's URL dies as soon as the artifact goes private,
+  and every URL dies when the passcode changes. The iframe and
   "Open full page" URLs you get as the owner work as bearer links until they expire, so share the
   `/a/<id>` link instead (`PATCH {revokeLinks: true}` invalidates all of them).
-- **Link sharing** relies on the unguessable artifact id (~124 random bits).
+- **Link sharing** relies on the unguessable artifact id (~124 random bits), plus the passcode
+  when one is set. Unlock cookies are HMAC-signed, scoped to `/a/<id>`, bound to the current
+  passcode and link epoch, `HttpOnly` and `SameSite=Lax`.
 - **App pages** use a strict CSP (`script-src 'self'`, `frame-ancestors 'none'`, and
   similar) and make no third-party requests.
 - **Agent safety.** Database docs written by viewers are labelled as untrusted in MCP results.
@@ -251,7 +285,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: text/html' \
 | `GET /api/artifacts?q=` | list |
 | `POST /api/artifacts` | create `{title?, description?, icon?, visibility?, label?, entry?, capabilities?, files:[{path, content, encoding?, contentType?}]}` |
 | `PUT /api/artifacts/:id` | new version (`mode: merge\|replace`, `remove: [...]`, `baseVersion`) |
-| `GET / PATCH / DELETE /api/artifacts/:id` | details, metadata, delete |
+| `GET / PATCH / DELETE /api/artifacts/:id` | details, metadata (`{title, description, icon, visibility, capabilities, passcode, revokeLinks}`), delete |
 | `GET /api/artifacts/:id/files/<path>?version=N` | download a file |
 | `/api/artifacts/:id/db/<collection>/<doc>` | page database (GET, PUT, PATCH, POST, DELETE) |
 
