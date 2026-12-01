@@ -2,12 +2,14 @@
 
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs, intFlag, expectPositionals, UsageError, HelpRequest } from './args.js';
 import { loadSettings, normalizeServerUrl, saveLogin, forgetToken, configDir, CONFIG_FILE, readJsonObject, plainHttpWarning } from './config.js';
 import { createClient, ApiError, MAX_FILE_BYTES } from './client.js';
 import { loadContext } from './context.js';
 import { publishArtifact, parseFileSpec } from './publish.js';
 import { pickVersion, pickFile, downloadVersion, saveStreamed } from './download.js';
+import { SCENE_MAX, cleanScene, coverPending, coverUnavailable } from './cover.js';
 import {
   parseArtifactRef, isTextType, formatBytes, formatDate, plural, isDbName, isValidToken, TOKEN_RULE, viewerUrl, zipFileName,
 } from './refs.js';
@@ -525,6 +527,90 @@ export async function open(argv, env) {
   out(url);
   openInBrowser(url);
   return 0;
+}
+
+// ---------------------------------------------------------------- cover
+
+/** How `cover --wait` polls the server (tests shorten these). */
+export const COVER_WAIT = { intervalMs: 2000, timeoutMs: 5 * 60 * 1000 };
+
+const PICTURE_SOURCES = { owner: 'your description', model: 'written by the language model', title: 'from the title' };
+
+/** What is on the card, in one line. */
+function coverLine(c) {
+  switch (c?.state) {
+    case 'ready': {
+      const scene = c.picture?.scene;
+      if (!scene) return 'Picture ready';
+      return `Picture: ${scene}${Object.hasOwn(PICTURE_SOURCES, c.picture.source) ? ` (${PICTURE_SOURCES[c.picture.source]})` : ''}`;
+    }
+    case 'queued':
+    case 'drawing': return 'Drawing a picture…';
+    case 'failed': return `Couldn't draw a picture: ${c.error || 'unknown error'}`;
+    case 'off': return 'No picture (turned off)';
+    case 'missing': return 'No picture yet (one is drawn soon; --new draws it now)';
+    case 'disabled': return 'Cover pictures are not set up on this server (COVER_IMAGE_URL).';
+    default: return `Picture state: ${c?.state ?? 'unknown'}`;
+  }
+}
+
+/** The card image's URL: the server's root-relative `preview` path on the server URL, else null. */
+const cardUrl = (server, preview) => (typeof preview === 'string' && /^\/(?!\/)[\x21-\x7e]*$/.test(preview) ? server + preview : null);
+
+const duration = (ms) => (ms >= 60_000 ? plural(Math.round(ms / 60_000), 'minute') : plural(Math.max(1, Math.round(ms / 1000)), 'second'));
+
+export async function cover(argv, env) {
+  const usage = 'self-artifact cover <id|url> [--new | --scene TEXT | --auto | --off] [--wait] [--json]';
+  const { flags, positionals } = parse('cover', argv, { string: ['scene'], boolean: ['new', 'auto', 'off', 'wait', 'json'] });
+  expectPositionals(positionals, { min: 1, max: 1, usage });
+  const id = requireRef(positionals[0]);
+  const actions = ['new', 'scene', 'auto', 'off'].filter((k) => (k === 'scene' ? flags.scene !== undefined : flags[k] === true));
+  if (actions.length > 1) throw new UsageError(`--${actions[0]} and --${actions[1]} cannot be combined`);
+  let body; // undefined: only show the status
+  if (flags.new) body = {};
+  else if (flags.auto) body = { scene: null };
+  else if (flags.off) body = { off: true };
+  else if (flags.scene !== undefined) {
+    // Checked like the server checks it, before any request.
+    const scene = cleanScene(flags.scene);
+    if (!scene) throw new UsageError('the scene is empty — use --auto to let the server pick one');
+    if (scene.length > SCENE_MAX) throw new UsageError(`the scene must be at most ${SCENE_MAX} characters (got ${scene.length})`);
+    body = { scene };
+  }
+
+  const { client, server } = loadContext({ env });
+  const call = (fn) => withArtifact(id, async () => {
+    try {
+      return await fn();
+    } catch (err) {
+      const why = coverUnavailable(err);
+      if (why === 'old_server') throw new ApiError(`${server} does not support cover pictures yet — update the server`, { code: 'not_supported' });
+      if (why === 'covers_off') throw new ApiError(`cover pictures are not set up on ${server} (COVER_IMAGE_URL)`, { status: 409, code: 'covers_off' });
+      throw err;
+    }
+  });
+  let c = await call(() => (body === undefined ? client.getCover(id) : client.setCover(id, body)));
+  if (flags.wait && coverPending(c)) {
+    if (!flags.json) note(coverLine(c));
+    const deadline = Date.now() + COVER_WAIT.timeoutMs;
+    while (coverPending(c)) {
+      const left = deadline - Date.now();
+      if (left <= 0) {
+        throw new Error(`gave up after ${duration(COVER_WAIT.timeoutMs)}: the picture is still ${c.state === 'queued' ? 'waiting for its turn' : 'being drawn'} — check again later with: self-artifact cover ${id}`);
+      }
+      await sleep(Math.min(COVER_WAIT.intervalMs, left));
+      c = await call(() => client.getCover(id));
+    }
+  }
+  if (flags.json) {
+    printJson(c);
+  } else {
+    out(coverLine(c));
+    const card = cardUrl(server, c?.preview);
+    if (card) out(`Card: ${card}`);
+  }
+  // Waiting for a picture that could not be drawn is a failure; just showing that state is not.
+  return flags.wait && c?.state === 'failed' ? 1 : 0;
 }
 
 // ---------------------------------------------------------------- db

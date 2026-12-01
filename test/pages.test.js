@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import {
-  renderErrorPage, renderGalleryPage, renderLoginPage, renderPasscodePage, renderViewerPage, shareTexts,
+  renderErrorPage, renderGalleryPage, renderLoginPage, renderPasscodePage, renderViewerPage, shareTexts, coverText,
 } from '../src/web/pages.js';
 
 const ASSETS = new URL('../src/web/assets/', import.meta.url);
@@ -463,7 +463,8 @@ test('every element id the client scripts look up exists in its page', () => {
   const pages = {
     'login.js': renderLoginPage({ next: '/', assetVersion: '1' }),
     'gallery.js': renderGalleryPage({ assetVersion: '1', publicUrl: 'https://a.example' }),
-    'viewer.js': renderViewerPage({ assetVersion: '1', data: viewerData() }),
+    // With cover pictures on, so the link-preview box (#lp …) is there too.
+    'viewer.js': renderViewerPage({ assetVersion: '1', data: { ...viewerData(), cover: { enabled: true, state: 'ready', scene: '', off: false, picture: null, preview: '/a/x/og.png?v=1' } } }),
   };
   for (const [script, html] of Object.entries(pages)) {
     const ids = idsIn(asset(script));
@@ -472,6 +473,41 @@ test('every element id the client scripts look up exists in its page', () => {
   }
   for (const script of ['gallery.js', 'viewer.js']) {
     for (const id of ['toast', 'sa-icons']) assert.ok(pages[script].includes(`id="${id}"`), `${script} page has #${id}`);
+  }
+});
+
+test('renderViewerPage: the link-preview box (cover pictures) for the owner', () => {
+  const page = (cover, extra = {}) => renderViewerPage({ assetVersion: '1', data: { ...viewerData(), ...extra, cover } });
+  // Off on the server, or not the owner: no box.
+  assert.doesNotMatch(page(null), /id="lp"/);
+  assert.doesNotMatch(page({ enabled: false, state: 'disabled' }), /id="lp"/);
+  const ready = page({ enabled: true, state: 'ready', scene: '', off: false, preview: '/a/x/og.png?v=abc', picture: { scene: HOSTILE, source: 'model' } });
+  assertNoRawHostile(ready);
+  assert.match(ready, /<img class="lp-img" id="lp-img" src="\/a\/x\/og\.png\?v=abc"/);
+  assert.match(ready, /<p class="lp-status" id="lp-status" role="status" aria-live="polite">Picture: &lt;\/script&gt;/);
+  assert.match(ready, /id="lp-new" type="button">/);
+  assert.match(ready, />Remove picture</);
+  const busy = page({ enabled: true, state: 'drawing', off: false, preview: '/a/x/og.png?v=1' });
+  assert.match(busy, /class="lp is-busy"/);
+  assert.match(busy, /id="lp-new" type="button" disabled>/);
+  assert.match(busy, /Drawing a picture…/);
+  const off = page({ enabled: true, state: 'off', off: true, preview: '/a/x/og.png?v=1' });
+  assert.match(off, />Add picture</);
+  assert.match(off, /No picture on the card\./);
+  assert.match(page({ enabled: true, state: 'failed', error: 'out of memory', preview: '/a/x/og.png?v=1' }), /Couldn&#39;t draw a picture: out of memory|Couldn't draw a picture: out of memory/);
+  // Only a same-origin path is used as the image.
+  assert.doesNotMatch(page({ enabled: true, state: 'ready', preview: 'javascript:alert(1)' }), /id="lp-img"/);
+  assert.doesNotMatch(page({ enabled: true, state: 'ready', preview: '//evil.example/x.png' }), /id="lp-img"/);
+});
+
+test('coverText: viewer.js uses the same wording', () => {
+  const src = asset('viewer.js');
+  for (const c of [
+    { state: 'ready', picture: { scene: 'X' } }, { state: 'ready' }, { state: 'queued' }, { state: 'drawing' },
+    { state: 'failed', error: 'X' }, { state: 'off' }, { state: 'disabled' }, { state: 'missing' },
+  ]) {
+    const text = coverText(c).replace(/X$/, '');
+    assert.ok(src.includes(text), `viewer.js says "${text}"`);
   }
 });
 

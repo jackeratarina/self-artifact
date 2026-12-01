@@ -68,6 +68,13 @@ the token in `SELF_ARTIFACT_TOKEN` in your environment. The token is the server'
    for the owner, the Export button for link viewers), so point the user there when they ask for
    one. The source files of a version come as one `.zip` from `self-artifact export <url>` or
    `GET /api/artifacts/<id>/zip?version=<n>` (owner only).
+8. **Cover picture.** If the server has cover pictures set up, the link-preview card gets a
+   picture of the page's topic, drawn locally a few seconds after publishing. When you publish,
+   you may describe a better one in English (at most 300 characters; concrete objects and
+   colours, no text or real people): MCP `cover_scene`, CLI
+   `self-artifact cover <url> --scene "…"`, HTTP `POST /api/artifacts/<id>/cover` with
+   `{"scene": "…"}`. Leave it out and the server picks one from the title and headings. The owner
+   sees the card under **Share** and can ask for a new picture or remove it there.
 
 ## Page contract
 
@@ -131,6 +138,7 @@ self-artifact info <url|id>                   # metadata and versions
 self-artifact read <url|id> [--version N] [--out DIR [--force]]
 self-artifact export <url|id> [--version N] [--out FILE|-] [--force]   # all files of a version as one .zip
 self-artifact share <url|id> [--private] [--passcode - | --no-passcode]   # passcode from stdin
+self-artifact cover <url|id> [--new | --scene TEXT | --auto | --off] [--wait]   # link-preview picture
 self-artifact edit <url|id> --title "New name"
 self-artifact delete <url|id> --yes
 self-artifact db <url|id> list todos          # also get/set/update/add/delete/collections
@@ -197,6 +205,7 @@ Requests with a JSON body need `-H 'Content-Type: application/json'`. `$ID` is t
 | Turn on the page database | `PATCH /api/artifacts/$ID` with `{"capabilities": {"db": true}}` |
 | Download a published file | `GET /api/artifacts/$ID/files/<path>?version=<n>` |
 | Download a version as a .zip | `GET /api/artifacts/$ID/zip?version=<n>` |
+| Cover picture | `GET /api/artifacts/$ID/cover` (status); `POST` with `{}` (new picture), `{"scene": "…"}` (your own description; `null` = automatic) or `{"off": true}` (none). `409 covers_off` when the server has no image model |
 | Delete, permanently | `DELETE /api/artifacts/$ID` |
 | Database: collections | `GET /api/artifacts/$ID/db` |
 | Database: list docs | `GET /api/artifacts/$ID/db/<collection>?limit=100&where=<URL-encoded JSON>` |

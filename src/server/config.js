@@ -112,7 +112,64 @@ export function loadConfig(env = process.env) {
     maxFiles: parseNumber('MAX_FILES', envValue(env, 'MAX_FILES'), 500, { integer: true }),
     contentTokenTtlHours: parseNumber('CONTENT_TOKEN_TTL_HOURS', envValue(env, 'CONTENT_TOKEN_TTL_HOURS'), 24),
     dbMaxKb: parseNumber('DB_MAX_KB', envValue(env, 'DB_MAX_KB'), 2048),
+    covers: loadCoverConfig(env),
     log: true,
+  };
+}
+
+/** COVER_* variables: cover pictures for link-preview cards (off unless COVER_IMAGE_URL is set). */
+function loadCoverConfig(env) {
+  const imageUrl = envValue(env, 'COVER_IMAGE_URL');
+  if (!imageUrl) return null;
+  const promptUrl = envValue(env, 'COVER_PROMPT_URL');
+  return {
+    imageUrl: parseBaseUrl('COVER_IMAGE_URL', imageUrl),
+    imageModel: envValue(env, 'COVER_IMAGE_MODEL') ?? null,
+    imageKey: envValue(env, 'COVER_IMAGE_KEY') ?? null,
+    promptUrl: promptUrl ? parseBaseUrl('COVER_PROMPT_URL', promptUrl) : null,
+    promptModel: envValue(env, 'COVER_PROMPT_MODEL') ?? null,
+    promptKey: envValue(env, 'COVER_PROMPT_KEY') ?? null,
+    style: envValue(env, 'COVER_STYLE') ?? undefined,
+    size: envValue(env, 'COVER_SIZE') ?? undefined,
+    pauseSec: parseNumber('COVER_PAUSE_SEC', envValue(env, 'COVER_PAUSE_SEC'), undefined, { min: 0, max: 3600, allowZero: true }),
+    timeoutSec: parseNumber('COVER_TIMEOUT_SEC', envValue(env, 'COVER_TIMEOUT_SEC'), undefined, { min: 0, max: 3600 }),
+  };
+}
+
+export const COVER_DEFAULTS = {
+  style: 'flat vector illustration, soft pastel colors, simple shapes, clean background',
+  size: '512x512',
+  pauseSec: 10,
+  timeoutSec: 180,
+};
+
+/** Validated cover settings, or null when cover pictures are off. */
+function resolveCovers(c) {
+  if (!c || typeof c !== 'object' || !c.imageUrl) return null;
+  const style = String(c.style ?? COVER_DEFAULTS.style).replace(/\s+/g, ' ').trim();
+  if (style.length > 300) throw new Error('COVER_STYLE must be at most 300 characters');
+  const sizeRaw = String(c.size ?? COVER_DEFAULTS.size).trim();
+  const m = /^(\d{2,4})x(\d{2,4})$/.exec(sizeRaw);
+  const width = m ? Number(m[1]) : 0;
+  const height = m ? Number(m[2]) : 0;
+  if (!m || width < 64 || height < 64 || width > 2048 || height > 2048) {
+    throw new Error(`COVER_SIZE must look like 512x512 (each side 64..2048), got: ${sizeRaw}`);
+  }
+  const num = (name, v, def, opts) => parseNumber(name, v === undefined || v === null ? undefined : v, def, opts);
+  const str = (v) => (v === undefined || v === null || v === '' ? null : String(v));
+  return {
+    imageUrl: parseBaseUrl('COVER_IMAGE_URL', c.imageUrl),
+    imageModel: str(c.imageModel),
+    imageKey: str(c.imageKey),
+    promptUrl: c.promptUrl ? parseBaseUrl('COVER_PROMPT_URL', c.promptUrl) : null,
+    promptModel: str(c.promptModel),
+    promptKey: str(c.promptKey),
+    style,
+    size: `${width}x${height}`,
+    pauseMs: Math.round(num('COVER_PAUSE_SEC', c.pauseSec, COVER_DEFAULTS.pauseSec, { min: 0, max: 3600, allowZero: true }) * 1000),
+    timeoutMs: Math.round(num('COVER_TIMEOUT_SEC', c.timeoutSec, COVER_DEFAULTS.timeoutSec, { min: 0, max: 3600 }) * 1000),
+    // Wait after a publish before drawing, so a scene sent right after it replaces the automatic one.
+    publishDelayMs: num('covers.publishDelayMs', c.publishDelayMs, 4000, { integer: true, min: 0, max: 60000, allowZero: true }),
   };
 }
 
@@ -177,6 +234,7 @@ export function resolveSettings(config) {
     contentTokenTtlHours: ttlHours,
     dbMaxKb,
     log: config.log === undefined ? true : config.log,
+    covers: resolveCovers(config.covers),
     ...deriveKeys(config),
     pageCsp: pageCsp(contentOrigin),
     rateLimits: resolveRateLimits(config.rateLimits),

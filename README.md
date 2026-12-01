@@ -16,6 +16,7 @@ and it works from any agent.
 - **Agent-native**: a CLI, an MCP server (6 tools) and a Claude Code skill. Re-publishing the same path from either one updates the same artifact.
 - **Page database**: `<script src="_sa/runtime.js">` gives a page `window.artifact.db` for trackers, polls, shared checklists and similar.
 - **Export**: PDF (through the browser's print dialog) and Markdown for anyone who can view a page, plus the source files as a ZIP for the owner.
+- **Cover pictures** (optional): link previews get a picture of each page's topic, drawn on your own machine by small open models (CPU is enough, about 10 s a picture). Nothing goes to an outside service.
 - **Boring to run**: no npm dependencies and no database server. Files plus JSON live under `data/`. The Docker image is plain `node:alpine` plus the source.
 
 ```
@@ -86,6 +87,7 @@ self-artifact publish report.html                            # same file again �
 | `export <url\|id> [--version N] [--out FILE\|DIR\|-] [--force]` | download a version's files as one `.zip` (`--out -`: to stdout) |
 | `share <url\|id> [--private] [--passcode CODE\|- / --no-passcode]` | anyone with the link / owner only; set or remove the passcode |
 | `edit <url\|id> --title … --description … --icon … --db/--no-db --passcode …/--no-passcode` | change metadata |
+| `cover <url\|id> [--new \| --scene TEXT \| --auto \| --off] [--wait] [--json]` | the link-preview picture: show it, draw a new one, describe it yourself, back to automatic, or remove it ([cover pictures](#cover-pictures)) |
 | `delete <url\|id> [--yes]` | delete permanently |
 | `open <url\|id>` | open in the browser |
 | `db <url\|id> collections\|list\|get\|set\|update\|add\|delete …` | read and write a page's database |
@@ -219,6 +221,42 @@ for anyone but you, so their titles never reach link crawlers. Set `TZ` (for exa
 dependencies, using the bundled [Be Vietnam Pro](https://github.com/bettergui/BeVietnamPro)
 fonts (SIL Open Font License, `src/server/og/fonts/OFL.txt`).
 
+## Cover pictures
+
+Optionally, each card also gets a picture of what the artifact is about, drawn on your own
+machine. A small language model reads the title, description and headings (in any language)
+and writes a short English scene, for example "a wooden table set with plates of vegetables and
+rice" for a Vietnamese 7-day meal plan. A small image model then draws it. Nothing is sent to
+an outside service.
+
+```bash
+docker/covers/models.sh   # once: ~2 GB into ./covers-models
+# .env: add docker-compose.covers.yml to COMPOSE_FILE, e.g.
+# COMPOSE_FILE=docker-compose.yml:docker-compose.tunnel.yml:docker-compose.covers.yml
+docker compose up -d --build
+```
+
+| | model | server | time on a 6-core laptop CPU (i7-8750H) |
+|---|---|---|---|
+| scene | [Qwen3.5-2B-Instruct](https://huggingface.co/unsloth/Qwen3.5-2B-GGUF) Q4_K_M, 1.3 GB, Apache-2.0 | [llama.cpp](https://github.com/ggml-org/llama.cpp) `llama-server` | 1–3 s |
+| picture | [SDXS-512-DreamShaper](https://huggingface.co/concedo/sdxs-512-tinySDdistilled-GGUF) Q8_0, 0.7 GB, OpenRAIL++ | [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) `sd-server` | about 7 s for 512×512 |
+
+- No GPU is needed. The two model servers sit on an internal Docker network that only
+  self-artifact can reach, and they can't reach the internet.
+- New artifacts get a picture a few seconds after publishing. A content update with the same
+  title and description keeps the picture; a new title or description draws a new one. When
+  cover pictures are first turned on, existing artifacts get theirs in the background, one at a
+  time, with a 10-second pause between pictures (`COVER_PAUSE_SEC`) so a small machine can cool
+  down.
+- In the viewer, **Share** shows the link preview with **New picture** and **Remove picture**.
+  You can also describe the picture yourself: `self-artifact cover <id> --scene "…"`, the MCP
+  tools' `cover_scene`, or `POST /api/artifacts/<id>/cover`.
+- A passcode-protected artifact's card stays generic for everyone but you, without the picture.
+- Any OpenAI-compatible endpoints work: `COVER_IMAGE_URL` takes `/images/generations` returning
+  PNG (`b64_json`), and `COVER_PROMPT_URL` takes `/chat/completions`. Without `COVER_PROMPT_URL`,
+  the title and description are the scene as they are, which suits English titles. If you point
+  these at a cloud service, titles, descriptions and headings are sent there.
+
 ## Export
 
 The viewer has an Export menu: in **More** (⋯) for you, and as an **Export** button for people
@@ -271,6 +309,12 @@ you share the link with.
   window, and the viewer treats the snapshot as data: it turns it into Markdown text and never
   inserts it into a page. Exported Markdown contains no content links (the artifact's own files
   become relative paths). The source ZIP is an owner-only API route.
+- **Cover pictures** are made only by the endpoints in `COVER_IMAGE_URL` and `COVER_PROMPT_URL`.
+  With `docker-compose.covers.yml` those are two local containers on an internal network with no
+  internet access, run read-only, as an unprivileged user and without capabilities. Only the
+  owner can see or change a picture's status, and a passcode-protected card shows no picture to
+  anyone else. The model's answer is untrusted: the server keeps only a PNG it can decode (8-bit,
+  at most 4096 px a side) and the first line of the scene text.
 - **App pages** use a strict CSP (`script-src 'self'`, `frame-ancestors 'none'`, and
   similar) and make no third-party requests.
 - **Agent safety.** Database docs written by viewers are labelled as untrusted in MCP results.
@@ -297,6 +341,14 @@ you share the link with.
 | `CONTENT_TOKEN_TTL_HOURS` | `24` | lifetime of signed content URLs |
 | `TZ` | `UTC` | time zone for dates on link-preview cards, e.g. `Asia/Ho_Chi_Minh` |
 | `DB_MAX_KB` | `2048` | page database size per artifact |
+| `COVER_IMAGE_URL` | — | turns cover pictures on: an OpenAI-compatible image API base, e.g. `http://covers-image:1234/v1` |
+| `COVER_PROMPT_URL` | — | OpenAI-compatible chat API base that writes the scene, e.g. `http://covers-prompt:8080/v1` |
+| `COVER_IMAGE_MODEL` / `COVER_PROMPT_MODEL` | — | `model` to send, if the API needs one |
+| `COVER_IMAGE_KEY` / `COVER_PROMPT_KEY` | — | bearer keys, if the API needs them |
+| `COVER_STYLE` | `flat vector illustration, soft pastel colors, simple shapes, clean background` | appended to every scene |
+| `COVER_SIZE` | `512x512` | picture size to ask for |
+| `COVER_PAUSE_SEC` / `COVER_TIMEOUT_SEC` | `10` / `180` | pause between pictures; time limit per request |
+| `COVER_THREADS` | `6` | CPU threads of the two model servers (docker-compose.covers.yml) |
 
 ## HTTP API
 
@@ -316,6 +368,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: text/html' \
 | `GET / PATCH / DELETE /api/artifacts/:id` | details, metadata (`{title, description, icon, visibility, capabilities, passcode, revokeLinks}`), delete |
 | `GET /api/artifacts/:id/files/<path>?version=N` | download a file |
 | `GET /api/artifacts/:id/zip?version=N` | download all files of a version as a `.zip` |
+| `GET / POST /api/artifacts/:id/cover` | cover picture status; `POST {}` draws a new one, `{scene: "…"\|null}` sets your own scene (null = automatic), `{off: true}` removes it |
 | `/api/artifacts/:id/db/<collection>/<doc>` | page database (GET, PUT, PATCH, POST, DELETE) |
 
 The full contract is in [docs/SPEC.md](docs/SPEC.md).

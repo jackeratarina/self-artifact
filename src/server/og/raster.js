@@ -138,9 +138,66 @@ export class Canvas {
     }
   }
 
+  /**
+   * Draw `img` ({ width, height, rgb }) into the w×h box at (x, y), scaled to cover it (centre
+   * crop), through `mask` (a w×h Coverage, e.g. rounded corners) when given. Each target pixel
+   * averages k×k bilinear samples (k grows as the picture shrinks) so downscaling doesn't alias.
+   */
+  image(img, x, y, w, h, mask = null) {
+    const values = mask ? mask.values() : null;
+    const scale = Math.max(w / img.width, h / img.height);
+    const sx0 = (img.width - w / scale) / 2;
+    const sy0 = (img.height - h / scale) / 2;
+    const k = Math.min(4, Math.max(1, Math.ceil(1 / scale)));
+    const rgb = [0, 0, 0];
+    for (let ty = 0; ty < h; ty++) {
+      const cy = y + ty;
+      if (cy < 0 || cy >= this.h) continue;
+      for (let tx = 0; tx < w; tx++) {
+        const cx = x + tx;
+        if (cx < 0 || cx >= this.w) continue;
+        const a = values ? Math.min(1, values[ty * mask.w + tx]) : 1;
+        if (a <= 0) continue;
+        rgb[0] = rgb[1] = rgb[2] = 0;
+        for (let j = 0; j < k; j++) {
+          for (let i = 0; i < k; i++) {
+            sampleBilinear(img, sx0 + (tx + (i + 0.5) / k) / scale - 0.5, sy0 + (ty + (j + 0.5) / k) / scale - 0.5, rgb);
+          }
+        }
+        const n = k * k;
+        const o = (cy * this.w + cx) * 3;
+        this.px[o] = this.px[o] + (rgb[0] / n - this.px[o]) * a + 0.5;
+        this.px[o + 1] = this.px[o + 1] + (rgb[1] / n - this.px[o + 1]) * a + 0.5;
+        this.px[o + 2] = this.px[o + 2] + (rgb[2] / n - this.px[o + 2]) * a + 0.5;
+      }
+    }
+  }
+
   pixel(x, y) {
     const i = (y * this.w + x) * 3;
     return [this.px[i], this.px[i + 1], this.px[i + 2]];
+  }
+}
+
+/** Add the bilinear sample of `img` at (fx, fy) (pixel centres at integers, edges clamped) to acc. */
+function sampleBilinear(img, fx, fy, acc) {
+  const { width, height, rgb } = img;
+  const x = clamp(fx, 0, width - 1);
+  const y = clamp(fy, 0, height - 1);
+  const x0 = Math.floor(x);
+  const y0 = Math.floor(y);
+  const x1 = Math.min(x0 + 1, width - 1);
+  const y1 = Math.min(y0 + 1, height - 1);
+  const dx = x - x0;
+  const dy = y - y0;
+  const i00 = (y0 * width + x0) * 3;
+  const i10 = (y0 * width + x1) * 3;
+  const i01 = (y1 * width + x0) * 3;
+  const i11 = (y1 * width + x1) * 3;
+  for (let c = 0; c < 3; c++) {
+    const top = rgb[i00 + c] + (rgb[i10 + c] - rgb[i00 + c]) * dx;
+    const bottom = rgb[i01 + c] + (rgb[i11 + c] - rgb[i01 + c]) * dx;
+    acc[c] += top + (bottom - top) * dy;
   }
 }
 

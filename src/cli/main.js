@@ -18,6 +18,7 @@ const COMMANDS = {
   export: cmd.exportZip,
   share: cmd.share,
   edit: cmd.edit,
+  cover: cmd.cover,
   delete: cmd.remove,
   open: cmd.open,
   db: cmd.db,

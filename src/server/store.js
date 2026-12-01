@@ -100,6 +100,35 @@ function visibilityFromDisk(raw, passcode) {
   return VISIBILITIES.has(raw) ? raw : 'private';
 }
 
+/** The cover-picture record of a new artifact (see covers.js). */
+export function emptyCover() {
+  return { scene: '', off: false, picture: null };
+}
+
+const PICTURE_SOURCES = new Set(['owner', 'model', 'title']);
+
+/** Cover record from disk; anything damaged just means "no picture yet" (it gets drawn again). */
+function normalizeCover(raw) {
+  const out = emptyCover();
+  if (!isPlainObject(raw)) return out;
+  if (typeof raw.scene === 'string') out.scene = raw.scene;
+  out.off = raw.off === true;
+  const p = raw.picture;
+  if (isPlainObject(p) && typeof p.sha256 === 'string' && SHA256_RE.test(p.sha256) &&
+      Number.isInteger(p.width) && p.width > 0 && Number.isInteger(p.height) && p.height > 0) {
+    out.picture = {
+      sha256: p.sha256,
+      width: p.width,
+      height: p.height,
+      scene: typeof p.scene === 'string' ? p.scene : '',
+      source: PICTURE_SOURCES.has(p.source) ? p.source : 'title',
+      key: typeof p.key === 'string' ? p.key : '',
+      createdAt: typeof p.createdAt === 'string' ? p.createdAt : '',
+    };
+  }
+  return out;
+}
+
 /** Validate a meta.json read from disk; throws on anything structurally wrong. */
 export function normalizeMeta(raw, dirName) {
   if (!isPlainObject(raw)) fail('meta.json is not an object');
@@ -122,6 +151,7 @@ export function normalizeMeta(raw, dirName) {
     createdAt: str(raw.createdAt, 'createdAt'),
     updatedAt: str(raw.updatedAt, 'updatedAt'),
     epoch: Number.isInteger(raw.epoch) && raw.epoch >= 1 ? raw.epoch : 1,
+    cover: normalizeCover(raw.cover),
     latest: versions[versions.length - 1].version,
     versions,
   };
@@ -218,6 +248,13 @@ export class Store {
     }
     await fsp.mkdir(path.dirname(file)).catch((err) => { if (err.code !== 'EEXIST') throw err; });
     await writeFileAtomic(file, buf);
+  }
+
+  /** Delete a blob that no version refers to any more (a replaced cover picture). */
+  async removeBlob(id, sha256) {
+    const meta = this.metas.get(id);
+    if (meta && meta.versions.some((v) => v.files.some((f) => f.sha256 === sha256))) return;
+    await fsp.rm(this.blobPath(id, sha256), { force: true });
   }
 
   async saveMeta(meta) {

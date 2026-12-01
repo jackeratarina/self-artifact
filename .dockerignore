@@ -7,3 +7,4 @@ test
 docs
 .env
 *.log
+covers-models

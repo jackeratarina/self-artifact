@@ -1,0 +1,98 @@
+# Optional overlay: cover pictures for link-preview cards, drawn on this machine's CPU (no GPU).
+#   1. docker/covers/models.sh     once: downloads the two models (~2 GB) into ./covers-models
+#   2. add this file to COMPOSE_FILE in .env, e.g.
+#      COMPOSE_FILE=docker-compose.yml:docker-compose.tunnel.yml:docker-compose.covers.yml
+#   3. docker compose up -d --build
+# A picture takes about 10 s on a 6-core laptop CPU: ~2 s for Qwen3.5-2B to write the scene, ~7 s
+# for SDXS to draw it. The two model servers sit on an internal network: only self-artifact can
+# reach them, and they can't reach the internet.
+services:
+  self-artifact:
+    environment:
+      COVER_IMAGE_URL: ${COVER_IMAGE_URL:-http://covers-image:1234/v1}
+      COVER_PROMPT_URL: ${COVER_PROMPT_URL:-http://covers-prompt:8080/v1}
+    networks:
+      - default
+      - covers
+
+  covers-image:
+    build: docker/covers
+    image: self-artifact-covers-image:local
+    container_name: self-artifact-covers-image
+    # sd-server answers only requests addressed to the name it listens on (or an IP address).
+    hostname: covers-image
+    restart: unless-stopped
+    command:
+      - --listen-ip
+      - covers-image
+      - --listen-port
+      - "1234"
+      - -m
+      - /models/sdxs-512-tinySDdistilled_Q8_0.gguf
+      - --steps
+      - "1"
+      - --cfg-scale
+      - "1"
+      - -t
+      - "${COVER_THREADS:-6}"
+      - --max-pending-jobs
+      - "4"
+      - --weight-residency-ttl
+      - "900"
+    volumes:
+      - ./covers-models:/models:ro
+    networks:
+      - covers
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 2g
+    logging: &logging
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  covers-prompt:
+    image: ghcr.io/ggml-org/llama.cpp:server-v1.1.0
+    container_name: self-artifact-covers-prompt
+    restart: unless-stopped
+    user: "1000:1000"
+    command:
+      - -m
+      - /models/Qwen3.5-2B-Q4_K_M.gguf
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - -t
+      - "${COVER_THREADS:-6}"
+      - -c
+      - "2048"
+      - --parallel
+      - "1"
+      - --chat-template-kwargs
+      - '{"enable_thinking":false}'
+      - --sleep-idle-seconds
+      - "900"
+    volumes:
+      - ./covers-models:/models:ro
+    networks:
+      - covers
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 3g
+    logging: *logging
+
+networks:
+  covers:
+    internal: true

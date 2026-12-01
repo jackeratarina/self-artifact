@@ -3,7 +3,10 @@ import {
   HttpError, badRequest, notFound, tooLarge, methodNotAllowed, readBody, readJson, parseJsonBuffer, sendJson,
   sendNoContent, mediaType, intParam, decodeSegment, hasBody,
 } from './http.js';
-import { ID_RE, VERSION_RE } from './validate.js';
+import { ID_RE, VERSION_RE, rejectUnknownKeys } from './validate.js';
+import { emptyCover } from './store.js';
+import { cleanScene, SCENE_MAX } from './covers.js';
+import { previewOf } from './views.js';
 import { rateLimited } from './auth.js';
 import { parsePublishJson, parsePublishRaw, createArtifact, updateArtifact, patchArtifact } from './publish.js';
 import { handleDbRequest } from './db.js';
@@ -149,6 +152,49 @@ async function downloadZip(app, req, res, ctx, meta) {
   }
 }
 
+/** GET /api/artifacts/<id>/cover, and the answer to a POST. */
+function coverStatus(app, meta) {
+  return { ...app.covers.status(meta), preview: `/a/${meta.id}/og.png?v=${previewOf(app, meta).hash}` };
+}
+
+/**
+ * POST /api/artifacts/<id>/cover: draw a new picture, optionally of a new `scene` (null or "" =
+ * automatic), or turn the picture off with { off: true }.
+ */
+async function coverRequest(app, req, res, id) {
+  const { store, settings } = app;
+  const body = await readJson(req, settings.limits.bodyBytes, { allowEmpty: true });
+  rejectUnknownKeys(body, new Set(['scene', 'off']));
+  let scene;
+  if (Object.hasOwn(body, 'scene')) {
+    if (body.scene !== null && typeof body.scene !== 'string') throw badRequest('scene must be a string (or null for an automatic one)');
+    scene = cleanScene(body.scene ?? '', Infinity);
+    if (scene.length > SCENE_MAX) throw badRequest(`scene is too long (max ${SCENE_MAX} characters)`);
+  }
+  if (Object.hasOwn(body, 'off') && typeof body.off !== 'boolean') throw badRequest('off must be true or false');
+  const off = body.off === true;
+  if (!app.covers.enabled) {
+    throw new HttpError(409, 'covers_off', 'cover pictures are not set up on this server (see COVER_IMAGE_URL)');
+  }
+  const meta = await store.lock(id, async () => {
+    const cur = store.get(id);
+    if (!cur) throw notFound('artifact not found');
+    const cover = { ...emptyCover(), ...cur.cover };
+    if (scene !== undefined) cover.scene = scene;
+    cover.off = off;
+    const drop = off && cover.picture ? cover.picture.sha256 : null;
+    if (off) cover.picture = null;
+    if (cover.scene === cur.cover?.scene && cover.off === Boolean(cur.cover?.off) && !drop) return cur;
+    const next = { ...cur, cover };
+    await store.saveMeta(next);
+    if (drop) await store.removeBlob(id, drop);
+    return next;
+  });
+  if (off) app.covers.forget(id);
+  else app.covers.redraw(id);
+  return sendJson(res, 202, coverStatus(app, meta));
+}
+
 export async function handleApi(app, req, res, ctx) {
   const { auth, settings, store } = app;
   const segs = ctx.path.split('/').slice(2); // ['', 'api', ...]
@@ -194,7 +240,9 @@ export async function handleApi(app, req, res, ctx) {
     if (method === 'POST') {
       owner();
       const input = await readPublishInput(app, req, ctx);
-      return sendJson(res, 201, publishResult(settings, await createArtifact(app, input)));
+      const result = await createArtifact(app, input);
+      app.covers.changed(result.meta);
+      return sendJson(res, 201, publishResult(settings, result));
     }
     throw methodNotAllowed(['GET', 'HEAD', 'POST']);
   }
@@ -218,19 +266,32 @@ export async function handleApi(app, req, res, ctx) {
     if (method === 'PUT') {
       if (!store.get(id)) throw notFound('artifact not found');
       const input = await readPublishInput(app, req, ctx);
-      return sendJson(res, 200, publishResult(settings, await updateArtifact(app, id, input)));
+      const result = await updateArtifact(app, id, input);
+      app.covers.changed(result.meta);
+      return sendJson(res, 200, publishResult(settings, result));
     }
     if (method === 'PATCH') {
       if (!store.get(id)) throw notFound('artifact not found');
       const body = await readJson(req, settings.limits.bodyBytes, { allowEmpty: true });
-      return sendJson(res, 200, detail(settings, await patchArtifact(app, id, body)));
+      const meta = await patchArtifact(app, id, body);
+      app.covers.changed(meta);
+      return sendJson(res, 200, detail(settings, meta));
     }
     await store.lock(id, async () => {
       if (!store.get(id)) throw notFound('artifact not found');
       app.db.forget(id); // drop unflushed page-database writes before the directory goes away
       await store.remove(id);
     });
+    app.covers.forget(id);
     return sendNoContent(res);
+  }
+
+  if (segs[2] === 'cover' && segs.length === 3) {
+    if (!isGet && method !== 'POST') throw methodNotAllowed(['GET', 'HEAD', 'POST']);
+    owner();
+    if (!store.get(id)) throw notFound('artifact not found');
+    if (isGet) return sendJson(res, 200, coverStatus(app, store.get(id)));
+    return coverRequest(app, req, res, id);
   }
 
   if (segs[2] === 'files') {

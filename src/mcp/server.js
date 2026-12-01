@@ -14,6 +14,7 @@ import { ConfigError } from '../cli/config.js';
 import { ApiError } from '../cli/client.js';
 import { publishArtifact } from '../cli/publish.js';
 import { pickVersion, pickFile, downloadVersion } from '../cli/download.js';
+import { SCENE_MAX, cleanScene, coverPending, coverUnavailable } from '../cli/cover.js';
 import { parseArtifactRef, isTextType, formatBytes, plural, DB_NAME_PATTERN } from '../cli/refs.js';
 import { protectedPathReason } from '../cli/guard.js';
 import { safeLine, safeBlock, safeJson } from '../cli/text.js';
@@ -39,6 +40,9 @@ const urlProp = (what = 'The artifact') => ({
 const titleProp = { type: 'string', maxLength: 200, description: 'Title shown in the gallery and browser tab.' };
 const descriptionProp = { type: 'string', maxLength: 1000, description: 'One-sentence summary shown on the gallery card.' };
 const iconProp = { type: 'string', maxLength: 40, description: 'One short generic word for the icon, e.g. chart, report, map, game.' };
+const COVER_SCENE_TEXT = 'Optional: a short English description (max 300 characters) of a picture for the link-preview card, ' +
+  'e.g. \'a bowl of pho with fresh herbs on a wooden table\'';
+const COVER_SCENE_ONLY = 'Only used when the server has cover pictures set up.';
 
 export const TOOLS = [
   {
@@ -90,6 +94,11 @@ export const TOOLS = [
           type: 'boolean',
           description: 'true: enable the page database (window.artifact.db). It stays enabled for later versions; ' +
             'turn it off with update_artifact.',
+        },
+        cover_scene: {
+          type: 'string',
+          maxLength: SCENE_MAX,
+          description: `${COVER_SCENE_TEXT}. Leave it out to let the server pick one from the title and content. ${COVER_SCENE_ONLY}`,
         },
       },
       required: ['file_path'],
@@ -148,8 +157,9 @@ export const TOOLS = [
     title: 'Update artifact settings',
     description: 'Change an artifact\'s metadata without publishing a new version: rename it (title, description, ' +
       'icon), share it (visibility "link": anyone with the URL can view), protect a shared link with a passcode ' +
-      '(passcode), make it private again (visibility "private"; links shared earlier stop working), or turn the ' +
-      'page database on or off (db). To change the page itself, edit the file and call publish_artifact again.',
+      '(passcode), make it private again (visibility "private"; links shared earlier stop working), turn the ' +
+      'page database on or off (db), or change the picture on its link-preview card (cover_scene). To change the ' +
+      'page itself, edit the file and call publish_artifact again.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -166,6 +176,12 @@ export const TOOLS = [
             'the artifact while it is shared with visibility "link" (on a private artifact it applies once it is ' +
             'shared); "" removes it. The owner never needs it. It cannot be read back later, so tell the user the ' +
             'passcode you set and suggest sending it separately from the link.',
+        },
+        cover_scene: {
+          type: 'string',
+          maxLength: SCENE_MAX,
+          description: `${COVER_SCENE_TEXT}; a new picture is drawn from it. "" goes back to one the server picks from ` +
+            `the title and content. ${COVER_SCENE_ONLY}`,
         },
       },
       required: ['url'],
@@ -345,11 +361,86 @@ const visibilityText = (v, hasPasscode) => {
 // Older servers don't report hasPasscode: say nothing about it then.
 const passcodeText = (a) => (typeof a.hasPasscode === 'boolean' ? ` · passcode ${a.hasPasscode ? 'on' : 'off'}` : '');
 
-function describeDetail(a, v) {
+// ------------------------------------------------------------------ cover pictures
+
+const SCENE_SOURCES = { owner: 'custom scene', model: 'scene written by the server\'s language model', title: 'scene from the title' };
+
+/** What the link-preview picture is, as a short phrase. */
+function coverText(c) {
+  switch (c?.state) {
+    case 'ready': {
+      const p = c.picture;
+      if (!p?.scene) return 'ready';
+      return `"${q(p.scene)}"${Object.hasOwn(SCENE_SOURCES, p.source) ? ` (${SCENE_SOURCES[p.source]})` : ''}`;
+    }
+    case 'queued':
+    case 'drawing': return c.scene ? `being drawn from "${q(c.scene)}"` : 'being drawn from the title and content';
+    case 'failed': return `could not be drawn (${q(c.error || 'unknown error')})`;
+    case 'off': return 'turned off';
+    case 'missing': return 'none yet';
+    default: return q(c?.state ?? 'unknown');
+  }
+}
+
+const COVER_UNAVAILABLE = {
+  covers_off: 'cover pictures are not set up on this server (COVER_IMAGE_URL)',
+  old_server: 'this server does not support cover pictures yet (it needs an update)',
+};
+
+/** cover_scene cleaned the way the server stores it ("" = automatic), or undefined when not given. */
+function coverSceneArg(args) {
+  if (args.cover_scene === undefined) return undefined;
+  const scene = cleanScene(args.cover_scene);
+  // The schema counts the text as given; NFC normalization can make it a little longer.
+  if (scene.length > SCENE_MAX) throw new ToolInputError(`"cover_scene" must be at most ${SCENE_MAX} characters`);
+  return scene;
+}
+
+/** Draw a picture of `scene` ("" = automatic) → the cover status; no cover pictures here → a clear error. */
+async function setCoverScene(client, id, scene) {
+  try {
+    return await client.setCover(id, { scene: scene || null });
+  } catch (err) {
+    const why = coverUnavailable(err);
+    if (why === 'covers_off') throw new ApiError(COVER_UNAVAILABLE.covers_off, { status: 409, code: why });
+    if (why === 'old_server') throw new ApiError(COVER_UNAVAILABLE.old_server, { code: 'not_supported' });
+    throw err;
+  }
+}
+
+/**
+ * Apply cover_scene after a publish or metadata change → one line for the result. That change
+ * already happened, so any problem here becomes a note instead of failing the call.
+ * keep (a republish): leave the picture alone when it already shows, or is being drawn from,
+ * this scene, or when pictures are turned off for the artifact (the owner's choice).
+ */
+async function coverSceneNote(client, id, scene, { keep = false } = {}) {
+  try {
+    if (keep) {
+      const cur = await client.getCover(id);
+      if (cur?.enabled === false) return `Note: ${COVER_UNAVAILABLE.covers_off}, so cover_scene was not used.`;
+      if (cur?.off) {
+        return 'Note: the link-preview picture is turned off for this artifact, so cover_scene was not used ' +
+          '(update_artifact with cover_scene turns it back on).';
+      }
+      if (cur?.scene === scene && (coverPending(cur) || (cur.state === 'ready' && cur.picture?.current !== false))) {
+        return `Link-preview picture: ${coverText(cur)} — unchanged, as cover_scene is the same.`;
+      }
+    }
+    return `Link-preview picture: ${coverText(await client.setCover(id, { scene: scene || null }))}.`;
+  } catch (err) {
+    const why = coverUnavailable(err);
+    if (why) return `Note: ${COVER_UNAVAILABLE[why]}, so cover_scene was not used.`;
+    return `Note: the link-preview picture was not changed: ${q(err?.message || String(err))}.`;
+  }
+}
+
+function describeDetail(a, v, cover) {
   const lines = [`"${q(a.title || 'Untitled')}" — ${q(a.url)}`];
   const count = a.versionCount ?? a.versions?.length ?? 0;
   lines.push(`id ${q(a.id)} · ${q(a.visibility)} · database ${a.capabilities?.db ? 'on' : 'off'}${passcodeText(a)} · ${plural(count, 'version')} (latest v${q(a.latest)}) · updated ${q(a.updatedAt)}`);
   if (a.description) lines.push(`Description: ${q(a.description)}`);
+  if (cover?.enabled === true) lines.push(`Link-preview picture: ${coverText(cover)}`);
   if (v) {
     const files = Array.isArray(v.files) ? v.files : [];
     const shown = files.slice(0, 50).map((f) => `${q(f.path)} (${formatBytes(f.size)})`).join(', ');
@@ -362,6 +453,7 @@ const HANDLERS = {
   async publish_artifact(args, { env, cwd, signal }) {
     const id = args.url !== undefined ? requireRef(args.url) : undefined;
     if (id && args.new) throw new ToolInputError('pass either "url" (update that artifact) or "new": true (create another one), not both');
+    const scene = coverSceneArg(args);
     const ctx = loadContext({ env, signal });
     const files = Object.entries(args.files || {}).map(([published, source]) => ({ published, source: expandHome(source) }));
     const res = await publishArtifact(ctx, {
@@ -387,6 +479,7 @@ const HANDLERS = {
     lines.push(`Visibility: ${visibilityText(res.visibility, res.result?.artifact?.hasPasscode === true)}`);
     lines.push(`Files in v${version}: ${res.files.slice(0, 50).map(q).join(', ')}${res.files.length > 50 ? `, … ${res.files.length - 50} more` : ''} (entry ${q(res.entry)}) · id ${q(res.id)}`);
     if (res.result?.artifact?.capabilities?.db) lines.push('Page database: on (window.artifact.db via <script src="_sa/runtime.js"></script>).');
+    if (scene !== undefined) lines.push(await coverSceneNote(ctx.client, res.id, scene, { keep: res.action === 'updated' }));
     for (const w of res.warnings) lines.push(`Warning: ${q(w)}`);
     return textResult(lines.join('\n'), {
       id: res.id,
@@ -427,9 +520,12 @@ const HANDLERS = {
       const reason = await protectedPathReason(outDir, { configDir: settings.dir });
       if (reason) throw new Error(`refusing to download into ${outDir}: ${reason}`);
     }
-    const detail = await artifactCall(id, () => client.getArtifact(id));
+    const [detail, cover] = await Promise.all([
+      artifactCall(id, () => client.getArtifact(id)),
+      client.getCover(id).catch(() => null), // only a detail: older servers have no cover pictures
+    ]);
     const v = pickVersion(detail, args.version);
-    const header = describeDetail(detail, v);
+    const header = describeDetail(detail, v, cover);
     if (outDir !== undefined) {
       const res = await downloadVersion(client, detail, {
         version: v.version, path: args.path, outDir, overwrite: args.overwrite === true,
@@ -464,9 +560,22 @@ const HANDLERS = {
     if (args.db !== undefined) fields.capabilities = { db: args.db };
     // The server checks the passcode (6-128 code points after NFC + trim); "" removes it.
     if (args.passcode !== undefined) fields.passcode = args.passcode === '' ? null : args.passcode;
-    if (!Object.keys(fields).length) throw new ToolInputError('nothing to update: pass at least one of title, description, icon, visibility, db or passcode');
+    const scene = coverSceneArg(args);
+    const patch = Object.keys(fields).length > 0;
+    if (!patch && scene === undefined) {
+      throw new ToolInputError('nothing to update: pass at least one of title, description, icon, visibility, db, passcode or cover_scene');
+    }
     const { client } = loadContext({ env, signal });
-    const a = await artifactCall(id, () => client.patchArtifact(id, fields));
+    let a;
+    let coverLine;
+    if (patch) {
+      a = await artifactCall(id, () => client.patchArtifact(id, fields));
+      if (scene !== undefined) coverLine = await coverSceneNote(client, id, scene);
+    } else {
+      // Only the picture changes: if that fails, so does the call.
+      coverLine = `Link-preview picture: ${coverText(await artifactCall(id, () => setCoverScene(client, id, scene)))}.`;
+      a = await artifactCall(id, () => client.getArtifact(id));
+    }
     const lines = [
       `Updated "${q(a.title || 'Untitled')}".`,
       `URL: ${q(a.url)}`,
@@ -481,6 +590,7 @@ const HANDLERS = {
       }
       lines.push(line);
     }
+    if (coverLine) lines.push(coverLine);
     return textResult(lines.join('\n'), summarize(a));
   },
 

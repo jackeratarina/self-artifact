@@ -22,6 +22,10 @@ src/web/pages.js             server-side HTML render functions (signatures below
 src/web/assets/*             static UI files served at /assets/<name>
 src/cli/*.js                 CLI implementation + API client (shared with MCP)
 src/mcp/server.js            MCP stdio server
+src/server/covers.js         cover pictures: background worker, scene writing, status
+src/server/og/*              link-preview card: TrueType reader, rasterizer, PNG encode/decode
+docker/covers/               sd-server image (Dockerfile) and models.sh (pinned model downloads)
+docker-compose.covers.yml    optional overlay: the two model servers on an internal network
 skills/self-artifact/SKILL.md  Claude Code skill, also served as the agent guide at /skill.md
 test/*.test.js               node:test tests (`npm test` = `node --test test/*.test.js`)
 test/helpers/*               test helpers (never named *.test.js)
@@ -46,6 +50,14 @@ docs/SPEC.md                 this file
 | `MAX_FILES` | `500` | max files in one version |
 | `CONTENT_TOKEN_TTL_HOURS` | `24` | lifetime of content capability URLs |
 | `DB_MAX_KB` | `2048` | max serialized size of one artifact's database |
+| `COVER_IMAGE_URL` | unset | cover pictures on: base of an OpenAI-compatible image API (`<base>/images/generations`) |
+| `COVER_PROMPT_URL` | unset | base of an OpenAI-compatible chat API (`<base>/chat/completions`) that writes the scene |
+| `COVER_IMAGE_MODEL`, `COVER_PROMPT_MODEL` | unset | `model` field to send |
+| `COVER_IMAGE_KEY`, `COVER_PROMPT_KEY` | unset | `Authorization: Bearer` keys to send |
+| `COVER_STYLE` | `flat vector illustration, soft pastel colors, simple shapes, clean background` | appended to every scene (≤ 300 chars) |
+| `COVER_SIZE` | `512x512` | `size` to ask for (each side 64–2048) |
+| `COVER_PAUSE_SEC` | `10` | pause after each picture before the next background one (0–3600) |
+| `COVER_TIMEOUT_SEC` | `180` | time limit per image request (the chat request: at most 60 s) |
 
 Derived keys: `sessionKey = HMAC-SHA256(SESSION_SECRET || ADMIN_TOKEN, 'self-artifact:session:' + sha256hex(ADMIN_TOKEN + '\0' + (ADMIN_PASSWORD || '')))`
 (so rotating the token or password always signs out every session),
@@ -87,6 +99,9 @@ meta.json:
   "passcode": null,
   "createdAt": "2026-11-19T03:00:00.000Z", "updatedAt": "2026-11-19T03:05:00.000Z",
   "epoch": 1, "latest": 2,
+  "cover": { "scene": "", "off": false,
+             "picture": { "sha256": "…hex…", "width": 512, "height": 512, "scene": "A wooden table …",
+                          "source": "model", "key": "…", "createdAt": "…" } },
   "versions": [
     { "version": 1, "createdAt": "…", "label": "Draft", "entry": "index.html", "size": 1234,
       "files": [ { "path": "index.html", "sha256": "…hex…", "size": 1234,
@@ -107,6 +122,13 @@ meta.json:
   unknown visibility into `private`, so running an older build fails closed (owner-only; if it saves
   the meta, the artifact stays private). `link+passcode` without a valid passcode record loads as
   `private`.
+- `cover` (cover pictures, see below): `scene` is the owner's own description ("" = automatic),
+  `off` turns the picture off, `picture` is `null` or the current picture, a blob of this artifact
+  that no version file refers to. `source`: `owner` (their scene), `model` (written by the
+  language model) or `title` (title and description as they are). `key` hashes what the picture
+  was drawn from (scene or title + description, and the style); a different key means stale.
+  A damaged or missing `cover` loads as `{ scene: "", off: false, picture: null }`. Builds before
+  0.7.0 drop the field when they save the meta.
 - Delete removes the whole artifact directory.
 
 ## Auth
@@ -350,6 +372,7 @@ escaped as `\u003c` `\u003e` `\u0026` `\u2028` `\u2029`. `data`:
   "shareUrl": "https://artifact.example.com/a/<id>",             // PUBLIC_URL based
   "preview": { "image": "https://artifact.example.com/a/<id>/og.png?v=<hash>",  // hash of the card's content
                "details": "Updated 29 Nov 2026, 18:29 GMT+7 · Version 2 · 4 files" },
+  "cover": null,                                                  // owner with cover pictures on: CoverStatus
   "isOwner": true
 }
 ```
@@ -360,7 +383,9 @@ viewers get `#export-btn` opening `#export-menu` with `#exp-pdf` and `#exp-md`. 
 Owner actions in the viewer (fetch, same-origin credentials, header `X-SA-CSRF: 1`):
 `PATCH /api/artifacts/<id>` `{visibility}` / `{title}` / `{passcode}` (set from the share panel's
 Passcode box; `null` removes; the value is cleared from the page when the box closes),
-`DELETE /api/artifacts/<id>` then go to `/`. Version switch = navigate to `/a/<id>?v=<n>`.
+`DELETE /api/artifacts/<id>` then go to `/`, `POST /api/artifacts/<id>/cover` `{}` / `{off: true}`
+(the share panel's Link preview box `#lp`: `#lp-img`, `#lp-status`, `#lp-new`, `#lp-off`; wording
+from `coverText()` in pages.js, which viewer.js repeats). Version switch = navigate to `/a/<id>?v=<n>`.
 Gallery: `GET /api/artifacts?q=&limit=200`; logout = `POST /api/logout` then go to `/login`.
 Login: `POST /api/login` `{secret}` → 204 → navigate to `next`; 401 → "Wrong token"; 429 → "Too many attempts".
 
@@ -394,7 +419,14 @@ database writes, 1 MB for everything else. `headersTimeout` is 30 s. Wrong metho
 | `DELETE /api/artifacts/<id>` | — | `204` |
 | `GET /api/artifacts/<id>/files/<path>?version=<n>` | — | raw bytes, `Content-Type: application/octet-stream`, `Content-Disposition: attachment`, `CSP: sandbox`, `X-Content-Type-Options: nosniff` (real type is in ArtifactDetail) |
 | `GET\|HEAD /api/artifacts/<id>/zip?version=<n>` | — | all files of the version (default latest) as a ZIP archive, streamed without Content-Length: `Content-Type: application/zip`, `Content-Disposition: attachment; filename="<slug>-v<n>.zip"`, `CSP: sandbox`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`. Entries `<slug>-v<n>/<path>` in the version's file order. Bad `version` 400, missing 404 (as for files); `413 too_large` when the archive would need zip64 (a file or the total over 4 GiB, more than 65 534 files); every blob is checked before the 200, so a missing one is a JSON 500, and a failure after the 200 cuts the connection |
+| `GET\|HEAD /api/artifacts/<id>/cover` | — | `CoverStatus` (below) |
+| `POST /api/artifacts/<id>/cover` | `{ scene?: string\|null, off?: boolean }` (unknown keys 400; `scene` cleaned to one line, ≤ 300 chars) | `202 CoverStatus`. `{ "off": true }` removes the picture (and its blob) and stops drawing one; anything else turns pictures on and draws a new one now, with `scene` replacing the owner's scene (`null` or `""` = automatic). `409 covers_off` when `COVER_IMAGE_URL` is unset |
 | `… /api/artifacts/<id>/db…` | see database table | |
+
+CoverStatus: `{ "enabled": bool, "state": "disabled"|"off"|"queued"|"drawing"|"failed"|"ready"|"missing",
+"scene": "" (owner's scene), "off": bool, "picture": null | { "scene", "source": "owner"|"model"|"title",
+"width", "height", "createdAt", "current": bool (false = stale, a new one is due) },
+"error"?: "…" (state failed), "preview": "/a/<id>/og.png?v=<hash>" }`.
 
 `<slug>` (ZIP names): the title NFD-normalized with combining marks removed, `đ`/`Đ` → `d`,
 lowercased, each run of other characters → `-`, `-` trimmed from both ends, at most 60 characters,
@@ -458,6 +490,7 @@ self-artifact info <id|url> [--json]                  metadata + versions
 self-artifact read <id|url> [--version N] [--path P] [--out DIR [--force]]   no --out: print file (default entry) to stdout; --out: download all files of the version (refuses to overwrite existing files without --force)
 self-artifact export <id|url> [--version N] [--out FILE|-] [--force]   GET /api/artifacts/<id>/zip → ./<slug>-v<n>.zip; --out DIR (existing, or ending in /) puts that name inside DIR; --out -: stdout, refused on a TTY; no overwrite without --force; streamed into a temp file, renamed when complete; same protected-path rules as read --out
 self-artifact share <id|url> [--private] [--passcode CODE | --no-passcode]   visibility link (or private); --passcode - reads stdin / prompts twice
+self-artifact cover <id|url> [--new | --scene TEXT | --auto | --off] [--wait] [--json]   GET (no action) or POST /api/artifacts/<id>/cover ({} / {scene} / {scene: null} / {off: true}); one action at a time; --scene cleaned like the server does, empty or > 300 chars is a usage error (exit 2); prints "Picture: <scene> (<source>)" or the state, plus "Card: <server><preview>"; --wait polls every 2 s while queued/drawing (5 min limit, exit 1; a failed picture exits 1); 409 covers_off and the pre-0.7 404 become clear errors
 self-artifact edit <id|url> [--title T] [--description D] [--icon I] [--db | --no-db] [--passcode CODE | --no-passcode]
 self-artifact delete <id|url> [--yes]                 asks for confirmation on a TTY unless --yes
 self-artifact open <id|url>                           print URL and open it in the browser (xdg-open / open / start)
@@ -504,10 +537,10 @@ when it looks like `YYYY-MM-DD`, else `2025-06-18`; `capabilities: { tools: { li
 notifications never get a response. Tool results: `{ content: [{ type: "text", text }], structuredContent?, isError? }`.
 
 Tools (same config, API client and republish memory as the CLI):
-- `publish_artifact` `{ file_path (required: .html file or directory; absolute, or relative to the server cwd), files? (object: published path → local source path), title?, description?, icon?, label?, visibility? ("private"|"link"), url? (existing artifact URL/id to update), new? (boolean), db? (boolean) }`
+- `publish_artifact` `{ file_path (required: .html file or directory; absolute, or relative to the server cwd), files? (object: published path → local source path), title?, description?, icon?, label?, visibility? ("private"|"link"), url? (existing artifact URL/id to update), new? (boolean), db? (boolean), cover_scene? (≤ 300 chars) }`; with `cover_scene`, POSTs it to `/cover` after publishing (on a republish: not when the artifact already uses that scene and its picture is ready or being drawn, nor when the owner turned pictures off); cover problems become a `Note:` line, never a failed publish
 - `list_artifacts` `{ query?, limit? }`
-- `read_artifact` `{ url (required), version?, path?, out_dir?, overwrite? }` → metadata + text of the file (default entry; text up to 200 KB) or, with out_dir, writes all files there (existing files only with overwrite: true)
-- `update_artifact` `{ url (required), title?, description?, icon?, visibility?, db?, passcode? }` → metadata only (share / unshare / rename / passcode; `passcode: ""` removes it)
+- `read_artifact` `{ url (required), version?, path?, out_dir?, overwrite? }` → metadata (with a `Link-preview picture:` line when the server has cover pictures on) + text of the file (default entry; text up to 200 KB) or, with out_dir, writes all files there (existing files only with overwrite: true)
+- `update_artifact` `{ url (required), title?, description?, icon?, visibility?, db?, passcode?, cover_scene? }` → metadata only (share / unshare / rename / passcode; `passcode: ""` removes it; `cover_scene` draws a new link-preview picture of it, `""` = automatic, after the PATCH when there is one; alone, a cover error fails the call)
 - `delete_artifact` `{ url (required) }`
 - `artifact_data` `{ url (required), action ("collections"|"list"|"get"|"set"|"update"|"add"|"delete"), collection?, doc_id?, data?, where?, limit?, offset? }`
 
@@ -527,3 +560,37 @@ Tools (same config, API client and republish memory as the CLI):
   `runtime.js` get the HTML "expired" page. A bare `/c/<id>/<n>/<cap>` redirects (301) to `…/<cap>/`.
 - Base64 decoding is strict (400 on malformed input) and also accepts the URL-safe alphabet.
 - `ADMIN_TOKEN` must be printable ASCII without spaces (it travels in a header).
+
+### Cover pictures (`src/server/covers.js`)
+
+- Off unless `COVER_IMAGE_URL` is set (`settings.covers` is then non-null). One background worker
+  draws one picture at a time. Jobs are queued by artifact id (one pending job each). After a
+  publish, update or PATCH, a picture that is missing or stale is queued with a 4 s delay, so a
+  `POST …/cover` with a scene right after publishing replaces it. The owner's POSTs go first.
+- The scene: the owner's `cover.scene` if set (`source: owner`); else, with `COVER_PROMPT_URL`, a
+  chat completion (`max_tokens` 80, `temperature` 0.4) whose user message holds the title,
+  description, up to 8 h1–h3 headings of the latest entry file (HTML, or Markdown `#` lines; first
+  256 KB) and, when there are fewer than 3 headings, 400 characters of its text (`source: model`;
+  the first non-empty answer line, without `<think>…</think>`, list markers, a `Prompt:`/`Scene:`
+  label, quotes or a final period); else the title and description (`source: title`). A failed
+  chat request fails the job (it does not fall back to the title).
+- The picture: `POST <COVER_IMAGE_URL>/images/generations` with `{ prompt: "<scene>, <COVER_STYLE>",
+  n: 1, size: COVER_SIZE, output_format: "png", model? }`; `data[0].b64_json` must decode as an
+  8-bit non-interlaced PNG ≤ 4096 px a side. It is written as a blob, and `meta.cover.picture`
+  replaced under the artifact's lock (unless the artifact was deleted or turned off meanwhile);
+  the replaced picture's blob is removed unless a version file has the same content.
+  `updatedAt` does not change.
+- After each job that did work (or failed), the worker waits `COVER_PAUSE_SEC` before the next
+  background job; an owner's request ends the wait. A failure is kept in memory (state `failed`,
+  with the error) and not retried for 30 minutes, unless the owner asks.
+- A scan 30 s after startup and every 15 minutes queues every artifact whose picture is missing
+  or stale (and not off), most recently updated first.
+- Shutdown aborts the request in flight.
+- The card: `previewOf()` adds the picture's sha256 (when pictures are on and the artifact has one)
+  to the card key, so the og:image URL and ETag change with the picture. The card then puts the
+  picture in a 450 px rounded square on the right (centre-cropped, averaged down), and the
+  title, description and details in the narrower left column. `lockedPreviewOf()` never has a
+  picture. An unreadable picture blob is logged and the card is drawn without it.
+- Viewer data for the owner gets `cover: CoverStatus` when pictures are on; the share panel shows the
+  card with **New picture** / **Remove picture** (**Add picture** when off) and polls the status
+  every 2 s while a picture is queued or drawing (up to 4 minutes).

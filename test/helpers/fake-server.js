@@ -175,6 +175,7 @@ export async function startFakeServer({ token = FAKE_TOKEN, publicUrl } = {}) {
     const a = existing ?? {
       id: randomId(24), createdAt: now, epoch: 1, versions: [], blobs, description: '', icon: '',
       visibility: 'private', capabilities: { db: false }, db: { rev: 0, collections: {} }, passcode: null,
+      cover: { scene: '', off: false, picture: null, pending: [], error: null, drawn: 0 },
     };
     const version = (existing?.latest ?? 0) + 1;
     const fileList = [...set.values()].sort((x, y) => (x.path < y.path ? -1 : 1));
@@ -208,6 +209,79 @@ export async function startFakeServer({ token = FAKE_TOKEN, publicUrl } = {}) {
     if (body.revokeLinks) a.epoch += 1;
     a.updatedAt = tick();
     return detail(a);
+  }
+
+  // Cover pictures (GET/POST /api/artifacts/<id>/cover), off until setCovers({ enabled: true }).
+  // A requested picture is "drawn" over the answers that follow: each shows the next of `steps`
+  // (the POST's answer the first one), after the last one the picture is ready, or failed with
+  // the error `fail`.
+  const COVER_DEFAULTS = { enabled: false, steps: ['queued', 'drawing'], fail: null };
+  const covers = { ...COVER_DEFAULTS };
+
+  function coverStatus(a) {
+    const c = a.cover;
+    let state = 'missing';
+    if (!covers.enabled) state = 'disabled';
+    else if (c.off) state = 'off';
+    else if (c.pending.length) state = c.pending[0];
+    else if (c.error) state = 'failed';
+    else if (c.picture) state = 'ready';
+    const status = { enabled: covers.enabled, state, scene: c.scene, off: c.off, picture: c.picture && !c.off ? { ...c.picture } : null };
+    if (state === 'failed') status.error = c.error;
+    status.preview = `/a/${a.id}/og.png?v=${sha256(`${a.id}|${a.title}|${c.drawn}|${c.off}`).slice(0, 16)}`;
+    return status;
+  }
+
+  function finishPicture(a) {
+    const c = a.cover;
+    if (covers.fail) {
+      c.error = covers.fail;
+      return;
+    }
+    c.drawn += 1;
+    c.picture = {
+      scene: c.scene || `a sunny illustration of ${a.title}`, source: c.scene ? 'owner' : 'model',
+      width: 512, height: 512, createdAt: tick(), current: true,
+    };
+  }
+
+  /** After an answer: on to the next step, or the finished picture. */
+  function drawStep(a) {
+    const c = a.cover;
+    if (!c.pending.length) return;
+    c.pending.shift();
+    if (!c.pending.length) finishPicture(a);
+  }
+
+  function coverRoute(a, method, body) {
+    if (method === 'GET') {
+      const status = coverStatus(a);
+      drawStep(a);
+      return [200, status];
+    }
+    if (method !== 'POST') throw new HttpError(405, 'bad_request', 'method not allowed');
+    const b = body ?? {};
+    if (!isObject(b)) throw new HttpError(400, 'bad_request', 'request body must be a JSON object');
+    const unknown = Object.keys(b).find((k) => k !== 'scene' && k !== 'off');
+    if (unknown) throw new HttpError(400, 'bad_request', `unknown field in body: ${unknown}`);
+    let scene;
+    if ('scene' in b) {
+      if (b.scene !== null && typeof b.scene !== 'string') throw new HttpError(400, 'bad_request', 'scene must be a string (or null for an automatic one)');
+      scene = String(b.scene ?? '').replace(/\s+/g, ' ').trim();
+      if (scene.length > 300) throw new HttpError(400, 'bad_request', 'scene is too long (max 300 characters)');
+    }
+    if ('off' in b && typeof b.off !== 'boolean') throw new HttpError(400, 'bad_request', 'off must be true or false');
+    if (!covers.enabled) throw new HttpError(409, 'covers_off', 'cover pictures are not set up on this server (see COVER_IMAGE_URL)');
+    const c = a.cover;
+    if (scene !== undefined) c.scene = scene;
+    c.off = b.off === true;
+    c.error = null;
+    c.pending = c.off ? [] : [...covers.steps];
+    if (c.off) c.picture = null;
+    else if (!c.pending.length) finishPicture(a);
+    const status = coverStatus(a);
+    drawStep(a);
+    return [202, status];
   }
 
   function dbRoute(a, method, segments, query, body) {
@@ -319,6 +393,7 @@ export async function startFakeServer({ token = FAKE_TOKEN, publicUrl } = {}) {
       }
       throw new HttpError(405, 'bad_request', 'method not allowed');
     }
+    if (rest === 'cover') return coverRoute(a, method, body);
     if (rest.startsWith('files/')) {
       if (method !== 'GET') throw new HttpError(405, 'bad_request', 'method not allowed');
       const filePath = rest.slice('files/'.length).split('/').map(decodeURIComponent).join('/');
@@ -359,7 +434,7 @@ export async function startFakeServer({ token = FAKE_TOKEN, publicUrl } = {}) {
     requests.push({
       method: req.method, path: u.pathname, query: Object.fromEntries(u.searchParams),
       authorized: req.headers.authorization === `Bearer ${token}`, body: parsed,
-      userAgent: req.headers['user-agent'],
+      userAgent: req.headers['user-agent'], at: Date.now(),
     });
     let status;
     let payload;
@@ -427,6 +502,11 @@ export async function startFakeServer({ token = FAKE_TOKEN, publicUrl } = {}) {
     setDetailHook(fn) { control.detail = fn; },
     /** Send only the first `bytes` of zip downloads, then drop the connection; null = off. */
     setZipCutoff(bytes) { control.zipCutoff = bytes; },
+    /**
+     * Cover pictures: { enabled, steps, fail } (see coverRoute); options left out get their
+     * defaults, so null turns them off again (a picture then takes "queued", "drawing", ready).
+     */
+    setCovers(options) { Object.assign(covers, COVER_DEFAULTS, options || {}); },
     /** The last zip archive served (also when it was cut off). */
     get lastZip() { return zips.at(-1); },
     /** Store a db doc directly, e.g. as if a page viewer had written it. */

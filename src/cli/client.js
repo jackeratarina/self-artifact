@@ -291,6 +291,10 @@ export function createClient({
      * → the number of bytes. maxBytes: refuse a bigger archive (default maxFileBytes).
      */
     downloadZip: (id, { version, maxBytes } = {}, sink) => request('GET', `${art(id)}/zip`, { query: { version }, sink, maxBytes }),
+    /** → CoverStatus: the picture on the link-preview card (see cover.js for older servers) */
+    getCover: (id) => request('GET', `${art(id)}/cover`),
+    /** POST { scene?: string|null, off?: boolean } → CoverStatus: draw a new picture, or { off: true } removes it */
+    setCover: (id, body) => request('POST', `${art(id)}/cover`, { body }),
     db: {
       collections: async (id) => request('GET', db(id)),
       list: async (id, col, { limit, offset, where } = {}) => request('GET', db(id, col), {

@@ -1,6 +1,7 @@
 // HTML routes (/, /login, /a/<id>, /a/<id>/raw, /a/<id>/og.png), the passcode form (POST /a/<id>,
 // POST /a/<id>/raw), static assets, favicon, health check.
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import * as pages from '../web/pages.js';
@@ -12,6 +13,7 @@ import { contentUrl } from './tokens.js';
 import { ASSET_TYPES } from './mime.js';
 import { rateLimited } from './auth.js';
 import { renderCard } from './og/card.js';
+import { decodePng } from './og/png.js';
 import { normalizePasscode } from './passcode.js';
 
 const ASSET_RE = /^[a-z0-9][a-z0-9._-]*\.(css|js|svg|png|ico|woff2)$/;
@@ -132,6 +134,7 @@ function viewerData(app, meta, ver, k, isOwner) {
     rawUrl: isOwner ? `/a/${meta.id}/raw?v=${ver.version}` : `/a/${meta.id}/raw`,
     shareUrl: `${s.publicUrl}/a/${meta.id}`,
     preview: { image: `${s.publicUrl}/a/${meta.id}/og.png?v=${preview.hash}`, details: preview.details },
+    cover: isOwner && app.covers?.enabled ? { ...app.covers.status(meta), preview: `/a/${meta.id}/og.png?v=${preview.hash}` } : null,
     isOwner,
   };
 }
@@ -153,10 +156,16 @@ function hostOf(app) {
   }
 }
 
-function cardPreview(card, details) {
-  const key = JSON.stringify(card);
+function cardPreview(card, details, picture = null) {
+  const key = JSON.stringify(picture ? { ...card, picture } : card);
   const hash = crypto.createHash('sha256').update(key).digest('base64url').slice(0, 16);
-  return { card, key, hash, details };
+  return { card, key, hash, details, picture };
+}
+
+/** The cover picture's blob id, when cover pictures are on and this artifact has one. */
+function pictureOf(app, meta) {
+  const cover = meta.cover;
+  return app.covers?.enabled && cover && !cover.off && cover.picture ? cover.picture.sha256 : null;
 }
 
 /** What the card shows, plus a short hash of it for the og:image URL and the ETag. */
@@ -168,7 +177,7 @@ export function previewOf(app, meta) {
   return cardPreview({
     title: meta.title, description: meta.description || '', details, host: hostOf(app),
     tint: pages.tintIndex(meta.id), initial: pages.initialOf(meta.title),
-  }, details);
+  }, details, pictureOf(app, meta));
 }
 
 /** The card everyone but the owner gets for a passcode-protected artifact: nothing from the artifact. */
@@ -178,6 +187,17 @@ export function lockedPreviewOf(app, meta) {
     title: 'Protected artifact', description: 'Ask the person who shared it for the passcode.', details,
     host: hostOf(app), tint: pages.tintIndex(meta.id), initial: '', lock: true,
   }, details);
+}
+
+/** The decoded cover picture for a card, or null (none, or unreadable: the card goes without). */
+function loadPicture(app, id, sha256) {
+  if (!sha256) return null;
+  try {
+    return decodePng(fs.readFileSync(app.store.blobPath(id, sha256)));
+  } catch (err) {
+    app.logger.warn(`cover picture of ${id} is unusable: ${err.message}`);
+    return null;
+  }
 }
 
 /**
@@ -190,12 +210,12 @@ function previewImage(app, req, res, ctx, id) {
   if (ident.retryAfter > 0) throw rateLimited(ident.retryAfter);
   const meta = app.store.get(id);
   if (!meta || (!ident.owner && meta.visibility !== 'link')) throw notFound('This artifact does not exist or is not shared.');
-  const { card, key, hash } = !ident.owner && meta.passcode ? lockedPreviewOf(app, meta) : previewOf(app, meta);
+  const { card, key, hash, picture } = !ident.owner && meta.passcode ? lockedPreviewOf(app, meta) : previewOf(app, meta);
   let entry = previewCache.get(key);
   if (entry) {
     previewCache.delete(key); // move to the most recently used end
   } else {
-    entry = { png: renderCard(card), etag: `"og-${hash}"` };
+    entry = { png: renderCard(card, loadPicture(app, meta.id, picture)), etag: `"og-${hash}"` };
     if (previewCache.size >= PREVIEW_CACHE_MAX) previewCache.delete(previewCache.keys().next().value);
   }
   previewCache.set(key, entry);

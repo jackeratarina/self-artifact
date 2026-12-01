@@ -207,6 +207,18 @@ test('tools/list returns the six tools with complete input schemas', async () =>
     'subscribe', '<title>', 'dark', 'phone']) {
     assert.ok(guide.includes(phrase), `publish_artifact description mentions ${phrase}`);
   }
+  for (const name of ['publish_artifact', 'update_artifact']) {
+    const scene = byName[name].inputSchema.properties.cover_scene;
+    assert.equal(scene.type, 'string', name);
+    assert.equal(scene.maxLength, 300, name);
+    for (const phrase of ['Optional: a short English description (max 300 characters) of a picture for the link-preview card',
+      '\'a bowl of pho with fresh herbs on a wooden table\'', 'Only used when the server has cover pictures set up.']) {
+      assert.ok(scene.description.includes(phrase), `${name}.cover_scene mentions ${phrase}`);
+    }
+  }
+  assert.ok(byName.publish_artifact.inputSchema.properties.cover_scene.description.includes('Leave it out to let the server pick one from the title and content.'));
+  assert.ok(byName.update_artifact.inputSchema.properties.cover_scene.description.includes('"" goes back to one the server picks'));
+  assert.match(byName.update_artifact.description, /link-preview card \(cover_scene\)/);
   const passcode = byName.update_artifact.inputSchema.properties.passcode;
   assert.equal(passcode.type, 'string');
   assert.equal(passcode.maxLength, undefined, 'the server counts code points; the schema would count UTF-16 units');
@@ -355,7 +367,7 @@ test('list_artifacts, read_artifact, update_artifact and delete_artifact', async
   assert.deepEqual(fake.find('PATCH', `/api/artifacts/${id}`).at(-1).body, { title: 'Shared page', visibility: 'link', capabilities: { db: true } });
   const nothing = await mcp.call('update_artifact', { url });
   assert.equal(nothing.isError, true);
-  assert.match(textOf(nothing), /nothing to update: pass at least one of title, description, icon, visibility, db or passcode/);
+  assert.match(textOf(nothing), /nothing to update: pass at least one of title, description, icon, visibility, db, passcode or cover_scene/);
 
   const del = await mcp.call('delete_artifact', { url });
   assert.equal(del.isError, undefined);
@@ -441,6 +453,179 @@ test('update_artifact sets and removes a passcode, which no result ever contains
   }
   await mcp.finish();
   assert.equal(mcp.stdout.includes(CODE), false, 'the passcode never appears in tool results');
+});
+
+/** The requests since `since` as "METHOD /path", ids replaced by <id>. */
+const traffic = (since) => requestsSince(since).map((r) => `${r.method} ${r.path.replace(/[a-z0-9]{24}/, '<id>')}`);
+
+test('cover_scene: publish and update set the link-preview picture; a republish with the same scene keeps it', async () => {
+  const config = loggedIn();
+  const mcp = new Mcp({ config });
+  await mcp.initialize();
+  const file = write('mcpcover/page.html', '<title>Kubernetes upgrade runbook</title>');
+  const SCENE = 'a ship steering wheel on a calm blue sea';
+  const OTHER = 'a lighthouse at dawn';
+  const PUT = 'PUT /api/artifacts/<id>';
+  const GET_COVER = 'GET /api/artifacts/<id>/cover';
+  const POST_COVER = 'POST /api/artifacts/<id>/cover';
+  fake.setCovers({ enabled: true });
+  try {
+    // Asked for right after the publish, with the scene the way the server stores it.
+    let since = fake.requests.length;
+    const pub = await mcp.call('publish_artifact', { file_path: file, cover_scene: `  ${SCENE}\n` });
+    assert.equal(pub.isError, undefined, textOf(pub));
+    const { id, url } = pub.structuredContent;
+    assert.deepEqual(traffic(since), ['POST /api/artifacts', POST_COVER]);
+    assert.deepEqual(requestsSince(since)[1].body, { scene: SCENE });
+    assert.match(textOf(pub), new RegExp(`^Link-preview picture: being drawn from "${SCENE}"\\.$`, 'm'));
+    assert.deepEqual(Object.keys(pub.structuredContent), ['id', 'url', 'version', 'visibility', 'title', 'created', 'files']);
+
+    // Republishing with the same scene leaves the picture alone, while it is drawn and after.
+    since = fake.requests.length;
+    const same = await mcp.call('publish_artifact', { file_path: file, cover_scene: SCENE });
+    assert.deepEqual(traffic(since), [PUT, GET_COVER]);
+    assert.match(textOf(same), new RegExp(`^Link-preview picture: being drawn from "${SCENE}" — unchanged, as cover_scene is the same\\.$`, 'm'));
+    since = fake.requests.length;
+    const kept = await mcp.call('publish_artifact', { file_path: file, cover_scene: SCENE });
+    assert.deepEqual(traffic(since), [PUT, GET_COVER]);
+    assert.match(textOf(kept), new RegExp(`^Link-preview picture: "${SCENE}" \\(custom scene\\) — unchanged, as cover_scene is the same\\.$`, 'm'));
+    since = fake.requests.length;
+    assert.doesNotMatch(textOf(await mcp.call('publish_artifact', { file_path: file })), /Link-preview|cover/);
+    assert.deepEqual(traffic(since), [PUT], 'no cover_scene, no cover requests');
+
+    // A stale picture of the same scene, a new scene and "" (automatic) draw a new one.
+    fake.artifacts.get(id).cover.picture.current = false;
+    since = fake.requests.length;
+    await mcp.call('publish_artifact', { file_path: file, cover_scene: SCENE });
+    assert.deepEqual(traffic(since), [PUT, GET_COVER, POST_COVER]);
+    since = fake.requests.length;
+    await mcp.call('publish_artifact', { file_path: file, cover_scene: OTHER });
+    assert.deepEqual(traffic(since), [PUT, GET_COVER, POST_COVER]);
+    assert.deepEqual(requestsSince(since)[2].body, { scene: OTHER });
+    since = fake.requests.length;
+    const auto = await mcp.call('publish_artifact', { file_path: file, cover_scene: '' });
+    assert.deepEqual(requestsSince(since)[2].body, { scene: null });
+    assert.match(textOf(auto), /^Link-preview picture: being drawn from the title and content\.$/m);
+
+    // Pictures the owner turned off stay off on a republish …
+    Object.assign(fake.artifacts.get(id).cover, { off: true, picture: null, pending: [] });
+    since = fake.requests.length;
+    const off = await mcp.call('publish_artifact', { file_path: file, cover_scene: OTHER });
+    assert.equal(off.isError, undefined, textOf(off));
+    assert.deepEqual(traffic(since), [PUT, GET_COVER]);
+    assert.match(textOf(off), /^Note: the link-preview picture is turned off for this artifact, so cover_scene was not used \(update_artifact with cover_scene turns it back on\)\.$/m);
+
+    // … and update_artifact turns them back on; it always draws, even the same scene again.
+    for (let i = 0; i < 2; i++) {
+      since = fake.requests.length;
+      const upd = await mcp.call('update_artifact', { url, cover_scene: SCENE });
+      assert.equal(upd.isError, undefined, textOf(upd));
+      assert.deepEqual(traffic(since), [POST_COVER, 'GET /api/artifacts/<id>']);
+      assert.deepEqual(requestsSince(since)[0].body, { scene: SCENE });
+      assert.match(textOf(upd), /^Updated "Kubernetes upgrade runbook"\.\nURL: /);
+      assert.match(textOf(upd), new RegExp(`^Link-preview picture: being drawn from "${SCENE}"\\.$`, 'm'));
+      assert.deepEqual(Object.keys(upd.structuredContent), ['id', 'title', 'url', 'visibility', 'latest', 'versionCount', 'db', 'hasPasscode', 'updatedAt']);
+      assert.equal(fake.artifacts.get(id).cover.off, false);
+    }
+    since = fake.requests.length;
+    const both = await mcp.call('update_artifact', { url, title: 'Cluster upgrade runbook', cover_scene: '' });
+    assert.deepEqual(traffic(since), ['PATCH /api/artifacts/<id>', POST_COVER]);
+    assert.deepEqual(requestsSince(since)[1].body, { scene: null });
+    assert.match(textOf(both), /^Updated "Cluster upgrade runbook"\./);
+    assert.match(textOf(both), /^Link-preview picture: being drawn from the title and content\.$/m);
+
+    // read_artifact says what the picture is.
+    const drawing = textOf(await mcp.call('read_artifact', { url }));
+    assert.match(drawing, /^id [a-z0-9]{24} · private · .*\nLink-preview picture: being drawn from the title and content\nv\d+ /m);
+    assert.match(textOf(await mcp.call('read_artifact', { url })),
+      /^Link-preview picture: "a sunny illustration of Cluster upgrade runbook" \(scene written by the server's language model\)$/m);
+  } finally {
+    fake.setCovers(null);
+  }
+  await mcp.finish();
+});
+
+test('cover_scene: no cover pictures, an older server or a failure never fails a publish; bad values are refused', async () => {
+  const config = loggedIn();
+  const mcp = new Mcp({ config });
+  await mcp.initialize();
+  const file = write('mcpnocover/page.html', '<title>Hướng dẫn pha cà phê phin</title>');
+  const SCENE = 'a phin filter dripping coffee into a glass';
+
+  // No image model on the server (COVER_IMAGE_URL): published all the same, with a note.
+  const OFF_NOTE = /^Note: cover pictures are not set up on this server \(COVER_IMAGE_URL\), so cover_scene was not used\.$/m;
+  const pub = await mcp.call('publish_artifact', { file_path: file, cover_scene: SCENE });
+  assert.equal(pub.isError, undefined, textOf(pub));
+  assert.match(textOf(pub), OFF_NOTE);
+  const { id, url } = pub.structuredContent;
+  assert.ok(fake.artifacts.has(id));
+  let since = fake.requests.length;
+  assert.match(textOf(await mcp.call('publish_artifact', { file_path: file, cover_scene: SCENE })), OFF_NOTE);
+  assert.deepEqual(traffic(since), ['PUT /api/artifacts/<id>', 'GET /api/artifacts/<id>/cover'], 'the status tells: no POST to be refused');
+  const upd = await mcp.call('update_artifact', { url, icon: 'coffee', cover_scene: SCENE });
+  assert.equal(upd.isError, undefined, textOf(upd));
+  assert.match(textOf(upd), OFF_NOTE);
+  assert.equal(fake.artifacts.get(id).icon, 'coffee');
+  // When the picture is all there is to change, its failure is the call's failure.
+  const only = await mcp.call('update_artifact', { url, cover_scene: SCENE });
+  assert.equal(only.isError, true);
+  assert.equal(textOf(only), 'Error 409 (covers_off): cover pictures are not set up on this server (COVER_IMAGE_URL)');
+  const gone = await mcp.call('update_artifact', { url: 'zzzzzzzzzzzzzzzzzzzzzzzz', cover_scene: SCENE });
+  assert.equal(gone.isError, true);
+  assert.match(textOf(gone), /^Error 404 \(not_found\): artifact zzzzzzzzzzzzzzzzzzzzzzzz not found/);
+  assert.doesNotMatch(textOf(await mcp.call('read_artifact', { url })), /Link-preview/);
+
+  // A server from before cover pictures.
+  fake.setOverride((method, p) => (p.endsWith('/cover') ? [404, { error: 'not_found', message: 'no such API endpoint' }] : null));
+  try {
+    const OLD_NOTE = /^Note: this server does not support cover pictures yet \(it needs an update\), so cover_scene was not used\.$/m;
+    for (const args of [{ file_path: file, cover_scene: SCENE }, { file_path: file, new: true, cover_scene: SCENE }]) {
+      const res = await mcp.call('publish_artifact', args);
+      assert.equal(res.isError, undefined, textOf(res));
+      assert.match(textOf(res), OLD_NOTE);
+    }
+    assert.match(textOf(await mcp.call('update_artifact', { url, title: 'Phin coffee', cover_scene: SCENE })), OLD_NOTE);
+    const old = await mcp.call('update_artifact', { url, cover_scene: SCENE });
+    assert.equal(old.isError, true);
+    assert.equal(textOf(old), 'Error: this server does not support cover pictures yet (it needs an update)');
+    const read = await mcp.call('read_artifact', { url });
+    assert.equal(read.isError, undefined, textOf(read));
+    assert.doesNotMatch(textOf(read), /Link-preview/);
+  } finally {
+    fake.setOverride(null);
+  }
+
+  // Any other failure of the picture still leaves a successful publish, with a note.
+  fake.setCovers({ enabled: true });
+  fake.setOverride((method, p) => (method === 'POST' && p.endsWith('/cover') ? [500, { error: 'internal', message: 'the picture queue is full' }] : null));
+  try {
+    const res = await mcp.call('publish_artifact', { file_path: file, cover_scene: 'a different scene' });
+    assert.equal(res.isError, undefined, textOf(res));
+    assert.match(textOf(res), /^Note: the link-preview picture was not changed: the picture queue is full\.$/m);
+    const failed = await mcp.call('update_artifact', { url, cover_scene: 'a different scene' });
+    assert.equal(failed.isError, true);
+    assert.equal(textOf(failed), 'Error 500 (internal): the picture queue is full');
+  } finally {
+    fake.setOverride(null);
+    fake.setCovers(null);
+  }
+
+  // Bad values are refused before anything is sent.
+  since = fake.requests.length;
+  const bad = [
+    ['publish_artifact', { file_path: file, cover_scene: 5 }, /"cover_scene" must be a string/],
+    ['publish_artifact', { file_path: file, cover_scene: 'x'.repeat(301) }, /"cover_scene" must be at most 300 characters/],
+    ['update_artifact', { url, cover_scene: ['a kettle'] }, /"cover_scene" must be a string/],
+    // 151 characters that NFC, which the server applies, turns into 302.
+    ['update_artifact', { url, cover_scene: String.fromCodePoint(0x958).repeat(151) }, /"cover_scene" must be at most 300 characters/],
+  ];
+  for (const [name, args, re] of bad) {
+    const res = await mcp.call(name, args);
+    assert.equal(res.isError, true, `${name}: ${textOf(res)}`);
+    assert.match(textOf(res), re);
+  }
+  assert.equal(requestsSince(since).length, 0);
+  await mcp.finish();
 });
 
 test('artifact_data reads and writes the page database', async () => {

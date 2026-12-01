@@ -28,6 +28,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      - name: Compose files are valid (with the cover-pictures overlay)
+        run: |
+          touch .env
+          docker compose -f docker-compose.yml -f docker-compose.covers.yml config -q
+          sh -n docker/covers/models.sh
       - run: docker build -t self-artifact:ci .
       - name: Run and publish a page
         env:

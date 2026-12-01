@@ -120,6 +120,7 @@ const UI_ICONS = {
   globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a14 14 0 0 1 0 18 14 14 0 0 1 0-18z"/>',
   link: '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>',
   copy: '<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/>',
+  refresh: '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
   check: '<path d="M20 6 9 17l-5-5"/>',
   trash: '<path d="M3 6h18"/><path d="m19 6-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/>',
   pencil: '<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z"/>',
@@ -395,7 +396,37 @@ function exportItems(zipUrl, { head = true } = {}) {
 ${zipUrl ? `<a class="menu-item" id="exp-zip" role="menuitem" href="${esc(zipUrl)}" download>${uiIcon('archive')}<span>Source files (.zip)</span></a>\n` : ''}`;
 }
 
-function ownerBar({ id, title, tile, current, latest, versions, shared, passcode, rawUrl, shareUrl }) {
+// Cover-picture texts; assets/viewer.js keeps the same wording when the state changes.
+export function coverText(cover) {
+  const c = cover && typeof cover === 'object' ? cover : {};
+  switch (c.state) {
+    case 'ready': return c.picture && c.picture.scene ? `Picture: ${c.picture.scene}` : 'Picture ready';
+    case 'queued':
+    case 'drawing': return 'Drawing a picture… This takes about 10 seconds.';
+    case 'failed': return `Couldn't draw a picture: ${c.error || 'unknown error'}`;
+    case 'off': return 'No picture on the card.';
+    case 'disabled': return 'Cover pictures are turned off on this server.';
+    default: return 'No picture yet. One will be drawn shortly.';
+  }
+}
+
+/** The link-preview card with its cover picture and controls (owner, cover pictures set up). */
+function previewBox(cover) {
+  if (!cover || typeof cover !== 'object' || !cover.enabled) return '';
+  const src = safeUrl(cover.preview, '');
+  const busy = cover.state === 'queued' || cover.state === 'drawing';
+  return `<div class="lp${busy ? ' is-busy' : ''}" id="lp">
+<p class="lp-title">Link preview</p>
+${src ? `<img class="lp-img" id="lp-img" src="${esc(src)}" alt="The card shown where the link is shared" width="1200" height="630" decoding="async">` : ''}
+<p class="lp-status" id="lp-status" role="status" aria-live="polite">${esc(coverText(cover))}</p>
+<div class="lp-actions">
+<button class="btn btn-sm" id="lp-new" type="button"${busy ? ' disabled' : ''}>${uiIcon('refresh')}<span>New picture</span></button>
+<button class="btn btn-ghost btn-sm" id="lp-off" type="button">${cover.off ? 'Add picture' : 'Remove picture'}</button>
+</div>
+</div>`;
+}
+
+function ownerBar({ id, title, tile, current, latest, versions, shared, passcode, rawUrl, shareUrl, cover }) {
   const base = `/a/${encodeURIComponent(id)}`;
   const items = versions
     .map((v) => ({ ...v, n: toInt(v && v.version) }))
@@ -437,7 +468,7 @@ ${passcodeBox(passcode, texts)}
 <button class="btn btn-sm copy-btn" id="copy-link" type="button"><span class="copy-icon">${uiIcon('copy')}</span><span class="btn-text">Copy link</span></button>
 </div>
 <p class="share-hint" id="share-hint">${esc(texts.hint)}</p>
-</div>
+${previewBox(cover)}</div>
 </div>
 <a class="btn btn-ghost btn-sm hide-narrow" href="${esc(rawUrl)}" target="_blank" rel="noopener">${uiIcon('external')}<span>Open full page</span></a>
 <div class="pop-wrap">
@@ -539,6 +570,7 @@ export function renderViewerPage({ assetVersion, data } = {}) {
       id, title, tile, current, latest, shared, passcode, rawUrl,
       versions: Array.isArray(d.versions) ? d.versions : [],
       shareUrl: String(d.shareUrl ?? ''),
+      cover: d.cover,
     })
     : viewerBar({ title, tile, rawUrl });
 

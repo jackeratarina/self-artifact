@@ -7,6 +7,7 @@ import {
 } from './validate.js';
 import { resolveContentType, isHtmlType } from './mime.js';
 import { normalizePasscode, passcodeError, hashPasscode, verifyPasscode } from './passcode.js';
+import { emptyCover } from './store.js';
 
 const BODY_KEYS = new Set([
   'title', 'fallbackTitle', 'description', 'icon', 'visibility', 'label', 'entry', 'capabilities', 'files',
@@ -190,6 +191,7 @@ export async function createArtifact({ store, settings }, input) {
         createdAt: now,
         updatedAt: now,
         epoch: 1,
+        cover: emptyCover(),
         latest: 1,
         versions: [versionRecord(1, now, input, entry, filesMap)],
       };

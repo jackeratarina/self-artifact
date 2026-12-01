@@ -41,6 +41,11 @@ Manage
                                          keeps it out of shell history)
   edit <id|url> [--title T] [--description D] [--icon I] [--db | --no-db]
                 [--passcode CODE | --no-passcode]
+  cover <id|url> [--new | --scene TEXT | --auto | --off] [--wait] [--json]
+                                         show the picture on the link-preview card, draw
+                                         a new one, describe it yourself (--scene), go
+                                         back to automatic or remove it (servers set up
+                                         with COVER_IMAGE_URL; --wait: until it is drawn)
   delete <id|url> [--yes]                delete (asks for confirmation on a terminal)
   open <id|url>                          print the URL and open it in the browser
 
@@ -212,6 +217,33 @@ Change metadata without publishing a new version. An empty value (--title "") cl
                      shell history). It can't be shown again.
   --no-passcode      remove the passcode (an empty --passcode "" is refused)
   --json             print the updated artifact as JSON
+`,
+  cover: `Usage: self-artifact cover <id|url> [--new | --scene TEXT | --auto | --off] [--wait] [--json]
+
+Show or change the picture on an artifact's link-preview card (the image that chat apps and
+social sites show next to a shared link). Servers set up with COVER_IMAGE_URL draw one for
+every artifact with their own image model: of your description when you gave one, else of a
+scene made up from the title and content. Drawing one takes from seconds to a minute or so,
+depending on the server, and longer when other pictures are waiting (one at a time).
+
+Without an option, print what the picture shows and the card's URL. Only one of --new,
+--scene, --auto and --off at a time.
+
+  --new          draw a new picture now
+  --scene TEXT   draw a picture of TEXT, a short English description (at most 300
+                 characters), e.g. "a phin filter dripping coffee into a glass"; later
+                 pictures keep using it
+  --auto         go back to a scene the server makes up, and draw a new picture
+  --off          remove the picture and stop drawing one (--new, --scene or --auto bring
+                 it back)
+  --wait         wait until the picture is drawn (checks every 2 seconds); exits with 1
+                 when it can't be drawn or isn't done after 5 minutes
+  --json         print the server's cover status as JSON
+
+Examples
+  self-artifact cover k3m9x0q2w8e7r6t5y4u3i2o1
+  self-artifact cover k3m9x0q2w8e7r6t5y4u3i2o1 --scene "a phin filter dripping coffee" --wait
+  self-artifact cover k3m9x0q2w8e7r6t5y4u3i2o1 --off
 `,
   delete: `Usage: self-artifact delete <id|url> [--yes]
 

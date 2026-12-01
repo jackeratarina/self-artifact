@@ -646,7 +646,7 @@ test('read --out checks every path first and refuses hidden, unsafe and clashing
     ['GIT~1/config', /Windows short \(8\.3\) name/],
     ['a|b', /file names can't use/],
     ['what?.txt', /file names can't use/],
-    ['rtl‮txt.exe', /invisible control characters/],
+    ['rtl\u202etxt.exe', /invisible control characters/],
   ];
   for (const [name, re] of cases) {
     only(name);
@@ -1100,6 +1100,234 @@ test('--passcode - on a terminal asks twice without echo and refuses a mismatch'
   assert.equal(ok.stderr, 'Passcode: \nRepeat passcode: \n');
   assert.match(ok.stdout, /^Shared "Prompted" — anyone with the link and the passcode can view it:$/m);
   assert.deepEqual(newRequests(since).map((r) => r.body), [{ visibility: 'link', passcode: 'typed-at-prompt-1' }]);
+});
+
+const coverPosts = (id) => fake.find('POST', `/api/artifacts/${id}/cover`);
+const coverGets = (id) => fake.find('GET', `/api/artifacts/${id}/cover`);
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+/** The "Card: <url>" line of an artifact (the hash in ?v= changes with the card). */
+const cardRe = (id) => `Card: ${escapeRe(fake.url)}/a/${id}/og\\.png\\?v=[0-9a-f]{16}`;
+/** stdout of `cover`: exactly this line, then the card line. */
+const coverOut = (id, line) => new RegExp(`^${escapeRe(line)}\\n${cardRe(id)}\\n$`);
+
+/** Run the CLI with `cover --wait` polling every `intervalMs` and giving up after `timeoutMs`. */
+function runQuickWait(args, { config, intervalMs = 20, timeoutMs = 10_000 }) {
+  const probe = path.join(tmp, 'cover-wait-probe.mjs');
+  fs.writeFileSync(probe, `
+    const { COVER_WAIT } = await import(${JSON.stringify(pathToFileURL(path.join(ROOT, 'src/cli/commands.js')).href)});
+    Object.assign(COVER_WAIT, JSON.parse(process.env.COVER_WAIT_TEST));
+    const { main } = await import(${JSON.stringify(pathToFileURL(path.join(ROOT, 'src/cli/main.js')).href)});
+    const code = await main(process.argv.slice(2));
+    if (typeof code === 'number') process.exitCode = code;
+  `);
+  return run(args, { config, bin: probe, env: { COVER_WAIT_TEST: JSON.stringify({ intervalMs, timeoutMs }) } });
+}
+
+test('cover shows the link-preview picture and draws, describes, resets or removes it', async () => {
+  const config = loggedIn();
+  const p = published(await run(['publish', write('cover/page.html', '<title>Hướng dẫn pha cà phê phin</title>')], { config }));
+  const since = coverPosts(p.id).length;
+
+  // A server without an image model (COVER_IMAGE_URL): the status says so, a change is refused.
+  let r = await run(['cover', p.id], { config });
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, coverOut(p.id, 'Cover pictures are not set up on this server (COVER_IMAGE_URL).'));
+  r = await run(['cover', p.id, '--new'], { config });
+  assert.equal(r.code, 1);
+  assert.equal(r.stdout, '');
+  assert.equal(r.stderr, `self-artifact: cover pictures are not set up on ${fake.url} (COVER_IMAGE_URL)\n`);
+
+  fake.setCovers({ enabled: true });
+  try {
+    r = await run(['cover', p.url], { config });
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stdout, coverOut(p.id, 'No picture yet (one is drawn soon; --new draws it now)'));
+    assert.equal(r.stderr, '');
+
+    r = await run(['cover', p.id, '--new'], { config });
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stdout, coverOut(p.id, 'Drawing a picture…'));
+    assert.match((await run(['cover', p.id], { config })).stdout, coverOut(p.id, 'Drawing a picture…'));
+    r = await run(['cover', p.id], { config });
+    assert.match(r.stdout, coverOut(p.id, 'Picture: a sunny illustration of Hướng dẫn pha cà phê phin (written by the language model)'));
+    const status = JSON.parse((await run(['cover', p.id, '--json'], { config })).stdout);
+    assert.equal(status.state, 'ready');
+    assert.equal(r.stdout.split('\n')[1], `Card: ${fake.url}${status.preview}`, 'the card is the preview path on the server URL');
+
+    // --scene sends the scene the way the server stores it; later pictures keep using it.
+    r = await run(['cover', p.id, '--scene', '  a phin filter   dripping coffee\tinto a glass '], { config });
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stdout, coverOut(p.id, 'Drawing a picture…'));
+    const drawing = JSON.parse((await run(['cover', p.id, '--json'], { config })).stdout);
+    assert.deepEqual({ ...drawing, picture: undefined, preview: undefined }, {
+      enabled: true, state: 'drawing', scene: 'a phin filter dripping coffee into a glass', off: false, picture: undefined, preview: undefined,
+    });
+    assert.match((await run(['cover', p.id], { config })).stdout, coverOut(p.id, 'Picture: a phin filter dripping coffee into a glass (your description)'));
+
+    r = await run(['cover', p.id, '--auto'], { config });
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stdout, coverOut(p.id, 'Drawing a picture…'));
+    r = await run(['cover', p.id, '--off'], { config });
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stdout, coverOut(p.id, 'No picture (turned off)'));
+    assert.equal(JSON.parse((await run(['cover', p.id, '--json'], { config })).stdout).picture, null);
+
+    assert.deepEqual(coverPosts(p.id).slice(since).map((x) => x.body), [
+      {}, // refused: covers off
+      {},
+      { scene: 'a phin filter dripping coffee into a glass' },
+      { scene: null },
+      { off: true },
+    ]);
+    // Spaces collapse before the length check, like on the server: 450 typed, 299 sent.
+    r = await run(['cover', p.id, '--scene', ` ${'a  '.repeat(150)}`], { config });
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(coverPosts(p.id).at(-1).body.scene.length, 299);
+  } finally {
+    fake.setCovers(null);
+  }
+
+  // Help.
+  r = await run(['cover', '--help'], { config });
+  assert.equal(r.code, 0);
+  assert.match(r.stdout, /^Usage: self-artifact cover <id\|url> \[--new \| --scene TEXT \| --auto \| --off\] \[--wait\] \[--json\]\n/);
+  assert.equal((await run(['help', 'cover'], { config })).stdout, r.stdout);
+  assert.match((await run(['help'], { config })).stdout, /\n {2}cover <id\|url> \[--new \| --scene TEXT \| --auto \| --off\] \[--wait\] \[--json\]\n/);
+});
+
+test('cover --wait polls until the picture is drawn and exits with 1 when it fails or takes too long', async () => {
+  const config = loggedIn();
+  const p = published(await run(['publish', write('coverwait/page.html', '<title>Kubernetes upgrade runbook</title>')], { config }));
+  try {
+    // The real interval: one check, 2 seconds after the picture was asked for.
+    fake.setCovers({ enabled: true, steps: ['drawing'] });
+    let r = await run(['cover', p.id, '--new', '--wait'], { config });
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(r.stderr, 'Drawing a picture…\n');
+    assert.match(r.stdout, coverOut(p.id, 'Picture: a sunny illustration of Kubernetes upgrade runbook (written by the language model)'));
+    const [post] = coverPosts(p.id).slice(-1);
+    const gets = coverGets(p.id).filter((g) => g.at > post.at);
+    assert.equal(gets.length, 1);
+    assert.ok(gets[0].at - post.at >= 1900, `checked again after ${gets[0].at - post.at} ms`);
+
+    // Queued → drawing → ready, with a quicker interval from here on.
+    fake.setCovers({ enabled: true });
+    let asked = coverGets(p.id).length;
+    r = await runQuickWait(['cover', p.id, '--scene', 'a checklist on a clipboard next to a ship wheel', '--wait'], { config });
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(r.stderr, 'Drawing a picture…\n');
+    assert.match(r.stdout, coverOut(p.id, 'Picture: a checklist on a clipboard next to a ship wheel (your description)'));
+    assert.equal(coverGets(p.id).length - asked, 2);
+
+    // Nothing to wait for: one request. --json prints only the final status.
+    asked = coverGets(p.id).length;
+    r = await runQuickWait(['cover', p.id, '--wait', '--json'], { config });
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(JSON.parse(r.stdout).state, 'ready');
+    assert.equal(coverGets(p.id).length - asked, 1);
+    r = await runQuickWait(['cover', p.id, '--new', '--wait', '--json'], { config });
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(r.stderr, '', 'no progress note with --json');
+    assert.equal(JSON.parse(r.stdout).state, 'ready');
+    r = await runQuickWait(['cover', p.id, '--off', '--wait'], { config });
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stdout, coverOut(p.id, 'No picture (turned off)'));
+
+    // A picture that can't be drawn: a failure while waiting for it, a plain answer otherwise.
+    fake.setCovers({ enabled: true, fail: 'images.example.test answered 500: out of memory' });
+    r = await runQuickWait(['cover', p.id, '--new', '--wait'], { config });
+    assert.equal(r.code, 1);
+    assert.equal(r.stderr, 'Drawing a picture…\n');
+    assert.match(r.stdout, coverOut(p.id, 'Couldn\'t draw a picture: images.example.test answered 500: out of memory'));
+    r = await run(['cover', p.id], { config });
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stdout, coverOut(p.id, 'Couldn\'t draw a picture: images.example.test answered 500: out of memory'));
+    r = await run(['cover', p.id, '--json', '--wait'], { config });
+    assert.equal(r.code, 1);
+    assert.equal(JSON.parse(r.stdout).error, 'images.example.test answered 500: out of memory');
+
+    // Still waiting for its turn when the time is up.
+    fake.setCovers({ enabled: true, steps: Array(1000).fill('queued') });
+    r = await runQuickWait(['cover', p.id, '--new', '--wait'], { config, timeoutMs: 300 });
+    assert.equal(r.code, 1);
+    assert.equal(r.stdout, '');
+    assert.equal(r.stderr, 'Drawing a picture…\nself-artifact: gave up after 1 second: the picture is still waiting for its turn — ' +
+      `check again later with: self-artifact cover ${p.id}\n`);
+  } finally {
+    fake.setCovers(null);
+  }
+  // Without cover pictures there is nothing to wait for.
+  const r = await run(['cover', p.id, '--wait'], { config });
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, coverOut(p.id, 'Cover pictures are not set up on this server (COVER_IMAGE_URL).'));
+});
+
+test('cover: older servers, unknown artifacts, bad options and crafted server answers', async () => {
+  const config = loggedIn();
+  const p = published(await run(['publish', write('coverbad/page.html', '<title>Cover checks</title>')], { config }));
+  const since = fake.requests.length;
+  const cases = [
+    [['cover'], /missing argument — usage: self-artifact cover <id\|url> \[--new \| --scene TEXT \| --auto \| --off\] \[--wait\] \[--json\]/],
+    [['cover', 'not-an-id'], /not an artifact id or URL: "not-an-id"/],
+    [['cover', p.id, 'extra'], /unexpected argument "extra"/],
+    [['cover', p.id, '--new', '--off'], /--new and --off cannot be combined/],
+    [['cover', p.id, '--off', '--scene', 'a kettle'], /--scene and --off cannot be combined/],
+    [['cover', p.id, '--auto', '--new'], /--new and --auto cannot be combined/],
+    [['cover', p.id, '--scene', ''], /the scene is empty — use --auto to let the server pick one/],
+    [['cover', p.id, '--scene=  \t '], /the scene is empty/],
+    [['cover', p.id, '--scene', 'x'.repeat(301)], /the scene must be at most 300 characters \(got 301\)/],
+    [['cover', p.id, '--scene'], /option --scene requires a value/],
+    [['cover', p.id, '--wait=yes'], /option --wait does not take a value/],
+    [['cover', p.id, '--bogus'], /unknown option --bogus/],
+  ];
+  for (const [args, re] of cases) {
+    const r = await run(args, { config });
+    assert.equal(r.code, 2, `${args.join(' ')}: ${r.stderr}`);
+    assert.match(r.stderr, re);
+    assert.equal(r.stdout, '');
+  }
+  assert.equal(newRequests(since).length, 0, 'nothing was sent');
+
+  const unknown = await run(['cover', 'zzzzzzzzzzzzzzzzzzzzzzzz', '--new'], { config });
+  assert.equal(unknown.code, 1);
+  assert.equal(unknown.stderr, 'self-artifact: artifact zzzzzzzzzzzzzzzzzzzzzzzz not found\n');
+
+  // What a server from before cover pictures answers for /cover.
+  fake.setOverride((method, p2) => (p2.endsWith('/cover') ? [404, { error: 'not_found', message: 'no such API endpoint' }] : null));
+  try {
+    for (const args of [[], ['--scene', 'a kettle on a stove'], ['--off', '--wait']]) {
+      const r = await run(['cover', p.id, ...args], { config });
+      assert.equal(r.code, 1, args.join(' '));
+      assert.equal(r.stdout, '');
+      assert.equal(r.stderr, `self-artifact: ${fake.url} does not support cover pictures yet — update the server\n`);
+    }
+  } finally {
+    fake.setOverride(null);
+  }
+
+  // Server text is escaped; only a root-relative preview path becomes a card URL.
+  const ESC = '\u001b';
+  const crafted = (picture, preview) => [200, { enabled: true, state: 'ready', scene: '', off: false, picture, preview }];
+  const answers = [
+    crafted({ scene: `tea${ESC}]52;c;ZXZpbA==\u0007\nCard: https://evil.example/x.png`, source: 'model' }, '//evil.example/og.png'),
+    crafted({ scene: 'tea', source: '__proto__' }, 'https://evil.example/og.png'),
+    crafted({ scene: 'tea', source: 'owner' }, `/a/${p.id}/og.png?v=1 ${ESC}[2J`),
+  ];
+  try {
+    const outs = [];
+    for (const answer of answers) {
+      fake.setOverride((method, p2) => (p2.endsWith('/cover') ? answer : null));
+      const r = await run(['cover', p.id], { config });
+      assert.equal(r.code, 0, r.stderr);
+      assert.doesNotMatch(r.stdout, RAW_CONTROL);
+      outs.push(r.stdout);
+    }
+    assert.equal(outs[0], 'Picture: tea\\u001b]52;c;ZXZpbA==\\u0007\\nCard: https://evil.example/x.png (written by the language model)\n');
+    assert.equal(outs[1], 'Picture: tea\n');
+    assert.equal(outs[2], 'Picture: tea (your description)\n');
+  } finally {
+    fake.setOverride(null);
+  }
 });
 
 test('open prints the URL and starts the opener (and never fails without one)', { skip: process.platform !== 'linux' }, async () => {

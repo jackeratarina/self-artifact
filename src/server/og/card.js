@@ -96,6 +96,19 @@ export function wrapText(font, text, size, maxWidth, maxLines) {
   return { lines, truncated };
 }
 
+/** Like wrapText, but lines break only between " · " separated parts (a part too long is wrapped). */
+function wrapParts(font, text, size, maxWidth, maxLines) {
+  const parts = cleanText(text).split(' · ').filter(Boolean);
+  const lines = [];
+  for (const part of parts) {
+    const last = lines.length ? `${lines[lines.length - 1]} · ${part}` : null;
+    if (last && width(font, last, size) <= maxWidth) lines[lines.length - 1] = last;
+    else lines.push(part);
+  }
+  if (lines.length <= maxLines && lines.every((l) => width(font, l, size) <= maxWidth)) return lines;
+  return wrapText(font, text, size, maxWidth, maxLines).lines;
+}
+
 /** Draw one line of text with its baseline at (x, baseline). */
 function drawLine(canvas, font, text, size, x, baseline, color, alpha = 1) {
   const { glyphs, width: w } = shape(font, text, size);
@@ -203,6 +216,11 @@ function drawLock(canvas, x, y, tile, color, hole) {
   fillShape(canvas, roundedRect(cx - 2, bodyTop + 15, 4, 10, 1.5, 4), hole);
 }
 
+// With a picture, it sits on the right in a rounded square and the text column narrows.
+const PIC_SIZE = 450;
+const PIC_RIGHT = 70;
+const PIC_GAP = 48;
+
 /**
  * @param {object} card
  * @param {string} card.title
@@ -212,15 +230,28 @@ function drawLock(canvas, x, y, tile, color, hole) {
  * @param {number} [card.tint]      0..5, the gallery tile tint
  * @param {string} [card.initial]   letter for the tile
  * @param {boolean} [card.lock]     draw a padlock in the tile instead of the letter
+ * @param {{ width: number, height: number, rgb: Uint8Array }} [picture]  cover picture (decodePng)
  * @returns {Buffer} PNG
  */
-export function renderCard({ title, description = '', details = '', host = '', tint = 0, initial = '', lock = false } = {}) {
+export function renderCard({ title, description = '', details = '', host = '', tint = 0, initial = '', lock = false } = {}, picture = null) {
   const f = loadFonts();
   const t = TINTS[((tint % TINTS.length) + TINTS.length) % TINTS.length];
   const canvas = new Canvas(CARD_WIDTH, CARD_HEIGHT);
   canvas.gradient(darken(t.fg, 1.0), darken(t.fg, 0.45));
   fillShape(canvas, circle(CARD_WIDTH - 90, 40, 300), WHITE, 0.06);
   fillShape(canvas, circle(CARD_WIDTH - 250, CARD_HEIGHT + 60, 200), WHITE, 0.05);
+
+  let maxWidth = CARD_WIDTH - 2 * MARGIN;
+  if (picture) {
+    const px = CARD_WIDTH - PIC_RIGHT - PIC_SIZE;
+    const py = Math.round((CARD_HEIGHT - PIC_SIZE) / 2);
+    const ring = 8;
+    fillShape(canvas, roundedRect(px - ring, py - ring, PIC_SIZE + 2 * ring, PIC_SIZE + 2 * ring, 36 + ring), WHITE, 0.16);
+    const mask = new Coverage(PIC_SIZE, PIC_SIZE);
+    mask.polygon(roundedRect(0, 0, PIC_SIZE, PIC_SIZE, 36));
+    canvas.image(picture, px, py, PIC_SIZE, PIC_SIZE, mask);
+    maxWidth = px - PIC_GAP - MARGIN;
+  }
 
   // Tile with the initial, brand and host.
   const tile = 96;
@@ -238,17 +269,18 @@ export function renderCard({ title, description = '', details = '', host = '', t
     drawLine(canvas, f.bold, letter, letterSize, MARGIN + (tile - lw) / 2, MARGIN - 8 + tile / 2 + mid, t.fg);
   }
   const textX = MARGIN + tile + 28;
+  const headWidth = MARGIN + maxWidth - textX;
   drawLine(canvas, f.medium, 'self-artifact', 32, textX, MARGIN + 30, WHITE, 0.92);
-  if (host) drawLine(canvas, f.regular, cleanText(host), 26, textX, MARGIN + 72, WHITE, 0.68);
+  if (host) drawLine(canvas, f.regular, wrapText(f.regular, host, 26, headWidth, 1).lines[0] || '', 26, textX, MARGIN + 72, WHITE, 0.68);
 
   // Title: the largest size that fits in 3 lines, else the smallest size, truncated.
-  const maxWidth = CARD_WIDTH - 2 * MARGIN;
   const titleText = cleanText(title) || 'Untitled';
-  let size = 52;
+  const sizes = picture ? [64, 56, 50, 44] : [76, 68, 60, 52];
+  let size = sizes[sizes.length - 1];
   let wrapped = null;
-  for (const s of [76, 68, 60, 52]) {
+  for (const s of sizes) {
     const w = wrapText(f.bold, titleText, s, maxWidth, 3);
-    if (!w.truncated || s === 52) {
+    if (!w.truncated || s === sizes[sizes.length - 1]) {
       size = s;
       wrapped = w;
       break;
@@ -261,10 +293,17 @@ export function renderCard({ title, description = '', details = '', host = '', t
     baseline += lineHeight;
   }
 
-  // Description, if there is room above the details row.
-  const detailsBaseline = CARD_HEIGHT - MARGIN + 6;
-  const descSize = 32;
-  const descLineHeight = 44;
+  // Details at the bottom (two lines when the column is narrow), the description above them if
+  // there is room.
+  const detailsSize = picture ? 24 : 28;
+  const detailsLineHeight = Math.round(detailsSize * 1.35);
+  const detailLines = !cleanText(details) ? []
+    : picture ? wrapParts(f.medium, details, detailsSize, maxWidth, 2)
+      : wrapText(f.medium, details, detailsSize, maxWidth, 1).lines;
+  const lastDetailsBaseline = CARD_HEIGHT - MARGIN + 6;
+  const detailsBaseline = lastDetailsBaseline - (Math.max(1, detailLines.length) - 1) * detailsLineHeight;
+  const descSize = picture ? 28 : 32;
+  const descLineHeight = picture ? 40 : 44;
   let descBaseline = baseline - lineHeight + 30 + descLineHeight;
   const room = Math.floor((detailsBaseline - 64 - descBaseline) / descLineHeight) + 1;
   if (cleanText(description) && room > 0) {
@@ -274,9 +313,10 @@ export function renderCard({ title, description = '', details = '', host = '', t
     }
   }
 
-  if (cleanText(details)) {
-    const line = wrapText(f.medium, details, 28, maxWidth, 1).lines[0] || '';
-    drawLine(canvas, f.medium, line, 28, MARGIN, detailsBaseline, WHITE, 0.8);
+  let db = detailsBaseline;
+  for (const line of detailLines) {
+    drawLine(canvas, f.medium, line, detailsSize, MARGIN, db, WHITE, 0.8);
+    db += detailsLineHeight;
   }
   return encodePng(CARD_WIDTH, CARD_HEIGHT, canvas.px);
 }

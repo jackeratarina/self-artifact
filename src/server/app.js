@@ -9,6 +9,7 @@ import { DbStore } from './db.js';
 import { createAuth } from './auth.js';
 import { createDbLimiter } from './ratelimit.js';
 import { createPasscodes } from './passcode.js';
+import { createCovers } from './covers.js';
 import {
   HttpError, parseTarget, applyPageHeaders, applyContentHeaders, send, sendJson, jsonError, HTML_NO_STORE,
 } from './http.js';
@@ -58,6 +59,7 @@ export function createApp(config) {
   const auth = createAuth(settings);
   const dbLimiter = createDbLimiter(settings.rateLimits);
   const passcodes = createPasscodes(settings, auth, logger);
+  const covers = createCovers({ settings: settings.covers, store, logger });
   const app = {
     settings,
     store,
@@ -65,6 +67,7 @@ export function createApp(config) {
     auth,
     dbLimiter,
     passcodes,
+    covers,
     logger,
     version: VERSION,
     assetsDir: settings.assetsDir ? path.resolve(settings.assetsDir) : DEFAULT_ASSETS_DIR,
@@ -76,6 +79,7 @@ export function createApp(config) {
     passcodes.sweep();
   }, 60_000);
   sweeper.unref();
+  covers.start();
 
   async function handler(req, res) {
     const started = performance.now();
@@ -123,12 +127,14 @@ export function createApp(config) {
     app,
     store,
     db,
+    covers,
     config: settings,
     settings,
     logger,
     /** Stop timers, wait for in-flight writes, flush pending page-database writes. */
     async close() {
       clearInterval(sweeper);
+      await covers.stop();
       await store.drain();
       await db.flushAll();
     },

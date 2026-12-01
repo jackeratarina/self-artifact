@@ -342,5 +342,93 @@
     if (e.target === dialog && !confirmBtn.disabled) dialog.close(); // backdrop click
   });
 
+  // ------------------------------------------------- link preview picture
+
+  // Shown when cover pictures are set up (COVER_IMAGE_URL). Same wording as pages.js coverText().
+  const lp = $('lp');
+  if (lp) {
+    const lpImg = $('lp-img');
+    const lpStatus = $('lp-status');
+    const lpNew = $('lp-new');
+    const lpOff = $('lp-off');
+    const coverUrl = apiUrl + '/cover';
+    let cover = data.cover || {};
+    let pollTimer = 0;
+    let pollUntil = 0;
+    let sending = false;
+
+    const coverText = (c) => {
+      switch (c.state) {
+        case 'ready': return c.picture && c.picture.scene ? 'Picture: ' + c.picture.scene : 'Picture ready';
+        case 'queued':
+        case 'drawing': return 'Drawing a picture… This takes about 10 seconds.';
+        case 'failed': return "Couldn't draw a picture: " + (c.error || 'unknown error');
+        case 'off': return 'No picture on the card.';
+        case 'disabled': return 'Cover pictures are turned off on this server.';
+        default: return 'No picture yet. One will be drawn shortly.';
+      }
+    };
+    const waiting = (c) => c.state === 'queued' || c.state === 'drawing' || c.state === 'missing';
+
+    const renderCover = (c) => {
+      cover = c || {};
+      const busy = cover.state === 'queued' || cover.state === 'drawing';
+      lp.classList.toggle('is-busy', busy);
+      lpStatus.textContent = coverText(cover);
+      lpNew.disabled = busy || sending || cover.state === 'disabled';
+      lpOff.disabled = sending || cover.state === 'disabled';
+      lpOff.textContent = cover.off ? 'Add picture' : 'Remove picture';
+      if (lpImg && typeof cover.preview === 'string' && cover.preview.charAt(0) === '/' && lpImg.getAttribute('src') !== cover.preview) {
+        lpImg.src = cover.preview;
+      }
+      clearTimeout(pollTimer);
+      if (!waiting(cover)) {
+        pollUntil = 0;
+        return;
+      }
+      if (!pollUntil) pollUntil = Date.now() + 4 * 60 * 1000;
+      if (Date.now() > pollUntil) return; // give up quietly; reopening the panel checks again
+      pollTimer = setTimeout(refreshCover, 2000);
+    };
+
+    async function refreshCover() {
+      try {
+        renderCover(await SA.api('GET', coverUrl));
+      } catch (err) {
+        if (err && err.status === 401) return;
+        clearTimeout(pollTimer);
+        if (waiting(cover)) pollTimer = setTimeout(refreshCover, 5000);
+      }
+    }
+
+    async function sendCover(body) {
+      if (sending) return;
+      sending = true;
+      lpNew.disabled = true;
+      lpOff.disabled = true;
+      try {
+        pollUntil = 0;
+        const res = await SA.api('POST', coverUrl, body);
+        sending = false;
+        renderCover(res);
+      } catch (err) {
+        sending = false;
+        if (err && err.status === 401) return;
+        renderCover(cover);
+        lpStatus.textContent = (err && err.message) || "Couldn't change the picture.";
+      }
+    }
+
+    lpNew.addEventListener('click', () => sendCover({}));
+    lpOff.addEventListener('click', () => sendCover(cover.off ? {} : { off: true }));
+    // A rename or a new version may have started a new picture: check whenever the panel opens.
+    shareBtn.addEventListener('click', () => {
+      if (sharePanel.hidden) return;
+      pollUntil = 0;
+      refreshCover();
+    });
+    renderCover(cover);
+  }
+
   reflectVisibility();
 })();
