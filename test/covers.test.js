@@ -8,7 +8,7 @@ import http from 'node:http';
 import zlib from 'node:zlib';
 import { encodePng, decodePng, crc32 } from '../src/server/og/png.js';
 import { renderCard, CARD_WIDTH, CARD_HEIGHT } from '../src/server/og/card.js';
-import { cleanScene, sceneFromAnswer, topicOf, SCENE_MAX } from '../src/server/covers.js';
+import { cleanScene, sceneFromObjects, topicOf, SCENE_MAX } from '../src/server/covers.js';
 import { loadConfig, resolveSettings } from '../src/server/config.js';
 import { startTestServer, file, viewerData, TOKEN } from './helpers/server-harness.js';
 
@@ -139,12 +139,18 @@ describe('scene helpers', () => {
     assert.ok(cut.length <= SCENE_MAX && !cut.endsWith(' ') && cut.endsWith('word'));
   });
 
-  test('sceneFromAnswer: first useful line, without thinking, labels, quotes or a final period', () => {
-    assert.equal(sceneFromAnswer('<think>hmm, coffee?</think>\n\n"A steaming cup of coffee on a table."'), 'A steaming cup of coffee on a table');
-    assert.equal(sceneFromAnswer('Prompt: a red bicycle by a lake.\nSecond line'), 'a red bicycle by a lake');
-    assert.equal(sceneFromAnswer('- Scene: “a lighthouse at dusk”'), 'a lighthouse at dusk');
-    assert.equal(sceneFromAnswer('<think>never closed'), '');
-    assert.equal(sceneFromAnswer(null), '');
+  test('sceneFromObjects: "a still life of" the named objects; ones it draws badly are dropped', () => {
+    assert.equal(sceneFromObjects('clock, signal, keys'), 'a still life of clock, signal and keys');
+    assert.equal(sceneFromObjects('Scales, gears, and wheels.'), 'a still life of scales, gears and wheels');
+    assert.equal(sceneFromObjects('1. A brass key\n2. A padlock\n3. A laptop'), 'a still life of a brass key and a padlock');
+    assert.equal(sceneFromObjects('<think>hmm, coffee?</think>Objects: a compass, a paper map and a suitcase'), 'a still life of a compass, a paper map and a suitcase');
+    assert.equal(sceneFromObjects('kettle, a kettle, teapot, cup, saucer'), 'a still life of kettle, teapot and cup', 'duplicates dropped, at most 3');
+    assert.equal(sceneFromObjects('a red umbrella'), 'a still life of a red umbrella');
+    assert.equal(sceneFromObjects('a road sign, a signal flag'), 'a still life of a signal flag', '"sign" goes, "signal" stays');
+    // Nothing usable: a neutral still life rather than a screen full of garbled text.
+    for (const bad of ['a developer, a screen with code, a logo', '', '<think>never closed', 'one two three four five six seven']) {
+      assert.equal(sceneFromObjects(bad), 'a still life of an open notebook, a pencil and a cup of tea', JSON.stringify(bad));
+    }
   });
 
   test('topicOf: h1–h3 from HTML (entities decoded, scripts and styles skipped) and some text', () => {
@@ -156,12 +162,13 @@ describe('scene helpers', () => {
     assert.doesNotMatch(t.text, /no|h1\{\}/);
   });
 
-  test('topicOf and sceneFromAnswer stay fast on hostile input (unclosed tags, comments, think blocks)', () => {
+  test('topicOf and sceneFromObjects stay fast on hostile input (unclosed tags, comments, think blocks)', () => {
     const t = Date.now();
     const evil = '<h1'.repeat(60000) + '<script'.repeat(5000) + '<'.repeat(50000) + '<!--'.repeat(5000);
     assert.deepEqual(topicOf(Buffer.from(evil), 'text/html').headings, []);
     assert.deepEqual(topicOf(Buffer.from('<h2>Kept</h2>' + '<'.repeat(200000)), 'text/html').headings, ['Kept']);
-    assert.equal(sceneFromAnswer('<think>'.repeat(50000)), '');
+    assert.match(sceneFromObjects('<think>'.repeat(50000)), /notebook/);
+    assert.match(sceneFromObjects('a, '.repeat(100000)), /notebook/);
     assert.ok(Date.now() - t < 1000, `${Date.now() - t} ms`);
     // Comments and unclosed blocks hide what's inside them.
     const t2 = topicOf(Buffer.from('<!-- <h1>no</h1> --><h1>A <b>b</b></h1><svg><h3>no</h3></svg><h2>C</h2><style>'), 'text/html');
@@ -247,7 +254,7 @@ describe('the card with a picture', () => {
 function startFakeModels() {
   const calls = { chat: [], images: [] };
   const opts = {
-    scene: 'A steaming cup of coffee on a wooden table.',
+    scene: 'Coffee cup, phin filter, wooden table.',
     imageStatus: 200,
     imageBody: null, // override the JSON answer
     imageDelayMs: 0,
@@ -324,7 +331,7 @@ describe('the cover worker and API', () => {
     assert.equal(c.state, 'ready');
     assert.equal(c.enabled, true);
     assert.equal(c.picture.source, 'model');
-    assert.equal(c.picture.scene, 'A steaming cup of coffee on a wooden table');
+    assert.equal(c.picture.scene, 'a still life of coffee cup, phin filter and wooden table');
     assert.equal(c.picture.width, 32);
     assert.equal(c.picture.current, true);
     assert.match(c.preview, new RegExp(`^/a/${id}/og\\.png\\?v=`));
@@ -340,7 +347,7 @@ describe('the cover worker and API', () => {
     const img = models.calls.images.at(-1);
     assert.equal(img.headers.authorization, 'Bearer img-key');
     assert.deepEqual({ ...img.body, prompt: undefined }, { prompt: undefined, n: 1, size: '512x512', output_format: 'png', model: 'sdxs' });
-    assert.match(img.body.prompt, /^A steaming cup of coffee on a wooden table, flat vector illustration/);
+    assert.match(img.body.prompt, /^a still life of coffee cup, phin filter and wooden table, hand-drawn ink illustration/);
 
     // Stored as a blob of the artifact and recorded in meta.json.
     const meta = JSON.parse(fs.readFileSync(path.join(srv.dataDir, 'artifacts', id, 'meta.json'), 'utf8'));

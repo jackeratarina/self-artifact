@@ -37,12 +37,21 @@ async function readCapped(res, max, host) {
   return Buffer.concat(parts.map((c) => Buffer.from(c.buffer, c.byteOffset, c.length))).toString('utf8');
 }
 
+// The language model only names objects: a small one follows that far better than "write a scene
+// without screens or people", and the server builds the scene from them (sceneFromObjects).
 const SYSTEM_PROMPT = [
-  'You write prompts for a small image model that draws cover illustrations for web pages.',
-  'Given a page title, description and headings in any language, reply with ONE line in English, at most 25 words:',
-  'a concrete visual scene that shows the topic (objects, place, colours).',
-  'Never ask for text, letters, numbers, logos, charts with labels, or real people. No quotes, no preamble.',
+  'You help an illustrator draw a cover picture for a web page.',
+  'Given the page title, description and headings in any language, name 3 physical objects',
+  'that together hint at what the page is about and are easy to draw.',
+  'Things only: no people, no screens or computers, no text, letters, logos or charts.',
+  'Reply in English with the 3 objects separated by commas, nothing else.',
 ].join(' ');
+
+// Objects a small image model draws badly or that bring garbled text in: dropped from the list.
+const UNDRAWABLE = new RegExp('\\b(?:people|persons?|man|men|woman|women|boys?|girls?|child(?:ren)?|kids?|developers?|' +
+  'engineers?|users?|team|crowd|faces?|hands?|screens?|monitors?|laptops?|computers?|displays?|smartphones?|phones?|' +
+  'tablets?|text|letters?|words?|logos?|charts?|graphs?|code|diagrams?|signs?)\\b', 'i');
+const FALLBACK_OBJECTS = ['an open notebook', 'a pencil', 'a cup of tea'];
 
 /** One line of plain text: no control characters, whitespace collapsed. */
 export function cleanScene(s, max = SCENE_MAX) {
@@ -54,21 +63,38 @@ export function cleanScene(s, max = SCENE_MAX) {
   return text.length > max ? text.slice(0, max).replace(/\s+\S*$/, '') || text.slice(0, max) : text;
 }
 
-/** The first useful line of a language model's answer, without thinking, quotes or a label. */
-export function sceneFromAnswer(answer) {
+/** A model's answer without <think>…</think> blocks (an unclosed one hides the rest). */
+function stripThinking(answer) {
   let text = String(answer ?? '').slice(0, 4000);
   for (let i = text.search(/<think>/i); i >= 0; i = text.search(/<think>/i)) {
     const end = text.toLowerCase().indexOf('</think>', i);
     text = text.slice(0, i) + ' ' + (end < 0 ? '' : text.slice(end + 8));
   }
-  for (const raw of text.split(/\r?\n/)) {
-    let line = raw.trim().replace(/^[-*>#\s]+/, '');
-    line = line.replace(/^(?:prompt|scene|image|illustration|cover)\s*:\s*/i, '');
-    line = line.replace(/^["'`“”‘’]+|["'`“”‘’]+$/g, '').trim();
-    line = cleanScene(line).replace(/[.\s]+$/, '');
-    if (line) return line;
+  return text;
+}
+
+/**
+ * "a still life of X, Y and Z" from a model's list of objects (commas, "and", one per line or
+ * numbered all work). Objects it can't draw well (people, screens, text …) are dropped; with
+ * nothing left, a neutral still life.
+ */
+export function sceneFromObjects(answer) {
+  const objects = [];
+  for (const part of stripThinking(answer).split(/[\r\n,;]+|\s+and\s+/i)) {
+    const t = cleanScene(part, 60)
+      .replace(/^(?:[-*>#•]+|\d+[.)])\s*/, '')
+      .replace(/^(?:objects?|things?|answer)\s*:\s*/i, '')
+      .replace(/^(?:and|or)\s+/i, '')
+      .replace(/^["'`“”‘’]+|["'`“”‘’.!:]+$/g, '')
+      .trim()
+      .toLowerCase();
+    const bare = t.replace(/^(?:an?|the|some)\s+/, '');
+    if (bare.length < 2 || /^(?:an?|the|some|and|or|of)$/.test(bare) || t.split(' ').length > 6 || UNDRAWABLE.test(t)) continue;
+    if (!objects.some((o) => o.replace(/^(?:an?|the|some)\s+/, '') === bare)) objects.push(t);
+    if (objects.length === 3) break;
   }
-  return '';
+  const list = objects.length ? objects : FALLBACK_OBJECTS;
+  return `a still life of ${list.length > 1 ? `${list.slice(0, -1).join(', ')} and ${list[list.length - 1]}` : list[0]}`;
 }
 
 const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', '#39': "'" };
@@ -312,9 +338,9 @@ export function createCovers({ settings, store, logger, fetch: fetchImpl = globa
     };
     if (cfg.promptModel) body.model = cfg.promptModel;
     const answer = await callJson(`${cfg.promptUrl}/chat/completions`, cfg.promptKey, body, Math.min(cfg.timeoutMs, PROMPT_TIMEOUT_MS));
-    const scene = sceneFromAnswer(answer?.choices?.[0]?.message?.content);
-    if (!scene) throw new Error('the language model wrote no scene');
-    return { scene, source: 'model' };
+    const content = answer?.choices?.[0]?.message?.content;
+    if (typeof content !== 'string' || !content.trim()) throw new Error('the language model sent no answer');
+    return { scene: sceneFromObjects(content), source: 'model' };
   }
 
   async function picture(prompt) {

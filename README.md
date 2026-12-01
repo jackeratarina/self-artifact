@@ -225,9 +225,9 @@ fonts (SIL Open Font License, `src/server/og/fonts/OFL.txt`).
 
 Optionally, each card also gets a picture of what the artifact is about, drawn on your own
 machine. A small language model reads the title, description and headings (in any language)
-and writes a short English scene, for example "a wooden table set with plates of vegetables and
-rice" for a Vietnamese 7-day meal plan. A small image model then draws it. Nothing is sent to
-an outside service.
+and names three objects that hint at the topic, for example "bowl of rice, fresh vegetables,
+chopsticks" for a Vietnamese 7-day meal plan. A small image model then draws them as a
+hand-drawn ink and watercolour still life. Nothing is sent to an outside service.
 
 ```bash
 docker/covers/models.sh   # once: ~2 GB into ./covers-models
@@ -238,7 +238,7 @@ docker compose up -d --build
 
 | | model | server | time on a 6-core laptop CPU (i7-8750H) |
 |---|---|---|---|
-| scene | [Qwen3.5-2B-Instruct](https://huggingface.co/unsloth/Qwen3.5-2B-GGUF) Q4_K_M, 1.3 GB, Apache-2.0 | [llama.cpp](https://github.com/ggml-org/llama.cpp) `llama-server` | 1–3 s |
+| objects | [Qwen3.5-2B-Instruct](https://huggingface.co/unsloth/Qwen3.5-2B-GGUF) Q4_K_M, 1.3 GB, Apache-2.0 | [llama.cpp](https://github.com/ggml-org/llama.cpp) `llama-server` | 1–3 s |
 | picture | [SDXS-512-DreamShaper](https://huggingface.co/concedo/sdxs-512-tinySDdistilled-GGUF) Q8_0, 0.7 GB, OpenRAIL++ | [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) `sd-server` | about 7 s for 512×512 |
 
 - No GPU is needed. The two model servers sit on an internal Docker network that only
@@ -252,6 +252,9 @@ docker compose up -d --build
   You can also describe the picture yourself: `self-artifact cover <id> --scene "…"`, the MCP
   tools' `cover_scene`, or `POST /api/artifacts/<id>/cover`.
 - A passcode-protected artifact's card stays generic for everyone but you, without the picture.
+- People, screens, text, logos and charts come out garbled from a model this small, so they're
+  dropped from the list, and the scene is "a still life of …" those objects. A scene you write
+  yourself is drawn as written, in the same style (`COVER_STYLE`).
 - Any OpenAI-compatible endpoints work: `COVER_IMAGE_URL` takes `/images/generations` returning
   PNG (`b64_json`), and `COVER_PROMPT_URL` takes `/chat/completions`. Without `COVER_PROMPT_URL`,
   the title and description are the scene as they are, which suits English titles. If you point
@@ -345,7 +348,7 @@ you share the link with.
 | `COVER_PROMPT_URL` | — | OpenAI-compatible chat API base that writes the scene, e.g. `http://covers-prompt:8080/v1` |
 | `COVER_IMAGE_MODEL` / `COVER_PROMPT_MODEL` | — | `model` to send, if the API needs one |
 | `COVER_IMAGE_KEY` / `COVER_PROMPT_KEY` | — | bearer keys, if the API needs them |
-| `COVER_STYLE` | `flat vector illustration, soft pastel colors, simple shapes, clean background` | appended to every scene |
+| `COVER_STYLE` | `hand-drawn ink illustration with a light watercolor wash, loose lines, white background` | appended to every scene |
 | `COVER_SIZE` | `512x512` | picture size to ask for |
 | `COVER_PAUSE_SEC` / `COVER_TIMEOUT_SEC` | `10` / `180` | pause between pictures; time limit per request |
 | `COVER_THREADS` | `6` | CPU threads of the two model servers (docker-compose.covers.yml) |

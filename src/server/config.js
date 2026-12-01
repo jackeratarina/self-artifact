@@ -137,7 +137,7 @@ function loadCoverConfig(env) {
 }
 
 export const COVER_DEFAULTS = {
-  style: 'flat vector illustration, soft pastel colors, simple shapes, clean background',
+  style: 'hand-drawn ink illustration with a light watercolor wash, loose lines, white background',
   size: '512x512',
   pauseSec: 10,
   timeoutSec: 180,

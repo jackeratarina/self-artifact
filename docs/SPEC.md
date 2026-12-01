@@ -54,7 +54,7 @@ docs/SPEC.md                 this file
 | `COVER_PROMPT_URL` | unset | base of an OpenAI-compatible chat API (`<base>/chat/completions`) that writes the scene |
 | `COVER_IMAGE_MODEL`, `COVER_PROMPT_MODEL` | unset | `model` field to send |
 | `COVER_IMAGE_KEY`, `COVER_PROMPT_KEY` | unset | `Authorization: Bearer` keys to send |
-| `COVER_STYLE` | `flat vector illustration, soft pastel colors, simple shapes, clean background` | appended to every scene (≤ 300 chars) |
+| `COVER_STYLE` | `hand-drawn ink illustration with a light watercolor wash, loose lines, white background` | appended to every scene (≤ 300 chars) |
 | `COVER_SIZE` | `512x512` | `size` to ask for (each side 64–2048) |
 | `COVER_PAUSE_SEC` | `10` | pause after each picture before the next background one (0–3600) |
 | `COVER_TIMEOUT_SEC` | `180` | time limit per image request (the chat request: at most 60 s) |
@@ -568,12 +568,15 @@ Tools (same config, API client and republish memory as the CLI):
   publish, update or PATCH, a picture that is missing or stale is queued with a 4 s delay, so a
   `POST …/cover` with a scene right after publishing replaces it. The owner's POSTs go first.
 - The scene: the owner's `cover.scene` if set (`source: owner`); else, with `COVER_PROMPT_URL`, a
-  chat completion (`max_tokens` 80, `temperature` 0.4) whose user message holds the title,
-  description, up to 8 h1–h3 headings of the latest entry file (HTML, or Markdown `#` lines; first
-  256 KB) and, when there are fewer than 3 headings, 400 characters of its text (`source: model`;
-  the first non-empty answer line, without `<think>…</think>`, list markers, a `Prompt:`/`Scene:`
-  label, quotes or a final period); else the title and description (`source: title`). A failed
-  chat request fails the job (it does not fall back to the title).
+  chat completion (`max_tokens` 80, `temperature` 0.4) asking for 3 physical objects, comma
+  separated, whose user message holds the title, description, up to 8 h1–h3 headings of the
+  latest entry file (HTML, or Markdown `#` lines; first 256 KB) and, when there are fewer than 3
+  headings, 400 characters of its text (`source: model`). `sceneFromObjects()` splits the answer
+  (without `<think>…</think>`) on commas, semicolons, newlines and "and", drops list markers,
+  labels, quotes, duplicates, items over 6 words and anything with people, screens, devices,
+  text, logos, charts, code or signs, keeps 3 and returns "a still life of A, B and C" (nothing
+  left: "an open notebook, a pencil and a cup of tea"); else the title and description
+  (`source: title`). A failed chat request fails the job (it does not fall back to the title).
 - The picture: `POST <COVER_IMAGE_URL>/images/generations` with `{ prompt: "<scene>, <COVER_STYLE>",
   n: 1, size: COVER_SIZE, output_format: "png", model? }`; `data[0].b64_json` must decode as an
   8-bit non-interlaced PNG ≤ 4096 px a side. It is written as a blob, and `meta.cover.picture`
