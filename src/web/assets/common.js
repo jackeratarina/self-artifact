@@ -190,7 +190,8 @@
   // -------------------------------------------------------------- toast
 
   let toastTimer = 0;
-  SA.toast = function (message, kind) {
+  // kind: 'error' or nothing; ms: how long it stays (default 2.4 s, errors 5 s)
+  SA.toast = function (message, kind, ms) {
     let t = document.getElementById('toast');
     if (!t) {
       t = SA.el('div', { id: 'toast', class: 'toast', role: 'status', 'aria-live': 'polite' });
@@ -202,7 +203,7 @@
     void t.offsetWidth; // restart the transition
     t.classList.add('is-visible');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => t.classList.remove('is-visible'), kind === 'error' ? 5000 : 2400);
+    toastTimer = setTimeout(() => t.classList.remove('is-visible'), ms || (kind === 'error' ? 5000 : 2400));
   };
 
   // ------------------------------------------------------ popovers/menus

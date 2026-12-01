@@ -194,12 +194,53 @@ a sandboxed iframe whose `src` is a capability URL:
     artifact's `/c/<id>/<version>/<cap>/` prefix (and has no target other than `_self`, `_top`
     or `_parent`, and no `download`) gets `target="_blank"` and `rel` + `noopener`. ETag:
     `"<sha256>-<LINK_SHIM_VERSION>"`; Content-Length, Range and HEAD use the served bytes. The
-    owner file API (`/api/artifacts/<id>/files/…`) returns the stored bytes.
+    owner file API (`/api/artifacts/<id>/files/…`) returns the stored bytes. The same script
+    answers the viewer's Export menu (see "Export" below).
   - `no-transform` on every HTML response (artifact files, the expired-link page, app pages and
     error pages) keeps proxies from rewriting markup: behind Cloudflare, HTML otherwise gets the
     Web Analytics beacon injected and email addresses obfuscated. Other types stay compressible.
   - `OPTIONS /c/...` → 204 with `Access-Control-Allow-Methods: GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS`,
     `Access-Control-Allow-Headers: content-type`, `Access-Control-Max-Age: 600`.
+
+### Export (viewer ↔ framed page)
+
+The viewer's Export menu (`src/web/assets/export.js`) talks to the link script in the artifact
+frame with `postMessage`. Requests, sent to `frame.contentWindow` with target `'*'` (the frame's
+origin is opaque): `{ type: "self-artifact:export", op, id }`, `op` = `print` (+ `title`) or
+`snapshot`. The script (only while framed) ignores messages whose `source` isn't
+`window.parent`, and replies to `event.source` at `event.origin` (`'*'` when that is `"null"`)
+with the same `type` and `id`:
+- `print` → `{ ok: true }` at once, then (50 ms later) adds a `<style>`
+  (`@media print { html { print-color-adjust: exact } }` and an `@page` `@bottom-right`
+  page-number box, which also replaces Chrome's own footer and the content URL it would print),
+  sets `document.title` to `title` (the suggested PDF name), calls `window.print()`, and undoes
+  both on `afterprint`.
+- `snapshot` → `{ received: true }` at once, then, once the page has loaded (or after 3 s),
+  `{ ok: true, url: location.href, base: document.baseURI, prefix: "<origin>/c/<id>/<v>/<cap>/", tree }`
+  (or `{ ok: false, error }`). `tree` node: a text string, or `[tag, attrs, children]` with
+  only `href` (absolute) and `title` on `a`; `src` (absolute), `alt`, `title` on `img`; `src`,
+  `title` on `iframe`/`video`/`audio` (no children); `colspan`/`rowspan` on cells; `start` on
+  `ol`; `class` on `pre`/`code`; `type`, `checked` on `input`; `tex` (from a KaTeX-style
+  `annotation[encoding="application/x-tex"]`) and `display` on `math`; `ws: 1` where computed
+  `white-space` keeps line breaks. Whitespace-only text outside `pre` becomes `" "`. Left out:
+  `script style noscript template head title meta link base svg canvas object embed button
+  select textarea datalist option slot annotation annotation-xml`, and elements that are
+  `display: none`, `visibility: hidden|collapse` or `aria-hidden="true"`, unless the element is
+  a hidden alternative: a sibling with the same tag and a class token or `role` in common (or
+  both `section`/`article`) is shown, and the element's text is non-empty and differs from
+  every such shown sibling's text. Inside an included alternative, inherited
+  `visibility: hidden` doesn't count. Depth ≤ 200, at most 200 000 elements.
+
+The viewer waits 2.5 s for the print answer (none: "can't be printed from here", unless the
+wait itself took over 6 s, which means the print dialog blocked the tab), and 1.5 s for
+`received` then 15 s for the snapshot. Without a snapshot it fetches the frame's `src` itself
+(same origin only): `text/markdown` or `text/plain` is used as is, HTML is parsed with
+`DOMParser` and converted with `treeFromNode`, anything else is an error.
+`src/web/assets/markdown.js` (`window.SAMarkdown.toMarkdown(tree, { url, base, prefix, title })`)
+turns the tree into CommonMark plus GFM tables, task items and strikethrough: URLs under `prefix`
+become relative paths, links to the same page (`url` + `#…`) keep only their text, only
+http(s)/mailto/tel/ftp URLs are kept, and `title` becomes a `#` heading when the page has no
+`<h1>`. Downloads are named `<title>.md` (` (v<n>)` added when not the latest version).
 
 Iframe attributes used by the viewer page:
 `sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals allow-downloads"`
@@ -312,6 +353,10 @@ escaped as `\u003c` `\u003e` `\u0026` `\u2028` `\u2029`. `data`:
   "isOwner": true
 }
 ```
+Export menu: owners get items `#exp-pdf`, `#exp-md` and `#exp-zip` (a plain
+`<a href="/api/artifacts/<id>/zip?version=<shown version>" download>`) in the More menu; link
+viewers get `#export-btn` opening `#export-menu` with `#exp-pdf` and `#exp-md`. Scripts:
+`icons.js common.js viewer.js markdown.js export.js`.
 Owner actions in the viewer (fetch, same-origin credentials, header `X-SA-CSRF: 1`):
 `PATCH /api/artifacts/<id>` `{visibility}` / `{title}` / `{passcode}` (set from the share panel's
 Passcode box; `null` removes; the value is cleared from the page when the box closes),
@@ -348,7 +393,13 @@ database writes, 1 MB for everything else. `headersTimeout` is 30 s. Wrong metho
 | `PATCH /api/artifacts/<id>` | `{ title?, description?, icon?, visibility?, capabilities?, revokeLinks?, passcode? }` | `200 ArtifactDetail` (no new version). `passcode`: string sets it, `null` or `""` removes it; the response only says `hasPasscode` |
 | `DELETE /api/artifacts/<id>` | — | `204` |
 | `GET /api/artifacts/<id>/files/<path>?version=<n>` | — | raw bytes, `Content-Type: application/octet-stream`, `Content-Disposition: attachment`, `CSP: sandbox`, `X-Content-Type-Options: nosniff` (real type is in ArtifactDetail) |
+| `GET\|HEAD /api/artifacts/<id>/zip?version=<n>` | — | all files of the version (default latest) as a ZIP archive, streamed without Content-Length: `Content-Type: application/zip`, `Content-Disposition: attachment; filename="<slug>-v<n>.zip"`, `CSP: sandbox`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`. Entries `<slug>-v<n>/<path>` in the version's file order. Bad `version` 400, missing 404 (as for files); `413 too_large` when the archive would need zip64 (a file or the total over 4 GiB, more than 65 534 files); every blob is checked before the 200, so a missing one is a JSON 500, and a failure after the 200 cuts the connection |
 | `… /api/artifacts/<id>/db…` | see database table | |
+
+`<slug>` (ZIP names): the title NFD-normalized with combining marks removed, `đ`/`Đ` → `d`,
+lowercased, each run of other characters → `-`, `-` trimmed from both ends, at most 60 characters,
+`artifact` when empty ("Đề xuất và kế hoạch Q4" → `de-xuat-va-ke-hoach-q4`). Server: `slugify` in
+`src/server/zip.js`; the CLI's copy is `zipFileName` in `src/cli/refs.js` (a test keeps them equal).
 
 PublishBody (JSON):
 ```json
@@ -405,6 +456,7 @@ self-artifact publish <file.html|dir> [options]       print "Published v<n> · <
 self-artifact list [-q TEXT] [--limit N] [--json]
 self-artifact info <id|url> [--json]                  metadata + versions
 self-artifact read <id|url> [--version N] [--path P] [--out DIR [--force]]   no --out: print file (default entry) to stdout; --out: download all files of the version (refuses to overwrite existing files without --force)
+self-artifact export <id|url> [--version N] [--out FILE|-] [--force]   GET /api/artifacts/<id>/zip → ./<slug>-v<n>.zip; --out DIR (existing, or ending in /) puts that name inside DIR; --out -: stdout, refused on a TTY; no overwrite without --force; streamed into a temp file, renamed when complete; same protected-path rules as read --out
 self-artifact share <id|url> [--private] [--passcode CODE | --no-passcode]   visibility link (or private); --passcode - reads stdin / prompts twice
 self-artifact edit <id|url> [--title T] [--description D] [--icon I] [--db | --no-db] [--passcode CODE | --no-passcode]
 self-artifact delete <id|url> [--yes]                 asks for confirmation on a TTY unless --yes

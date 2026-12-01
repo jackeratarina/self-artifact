@@ -64,6 +64,10 @@ the token in `SELF_ARTIFACT_TOKEN` in your environment. The token is the server'
    characters. It can't be read back later, so give it to the user in your reply and suggest they
    send it separately from the link. `""` (MCP), `--no-passcode` (CLI) or `{"passcode": null}`
    (HTTP) removes it.
+7. **Export.** PDF and Markdown are made in the browser, from the viewer's Export menu (More ⋯
+   for the owner, the Export button for link viewers), so point the user there when they ask for
+   one. The source files of a version come as one `.zip` from `self-artifact export <url>` or
+   `GET /api/artifacts/<id>/zip?version=<n>` (owner only).
 
 ## Page contract
 
@@ -125,6 +129,7 @@ self-artifact publish ./dist                  # directory with index.html (repla
 self-artifact list [-q text]                  # newest first
 self-artifact info <url|id>                   # metadata and versions
 self-artifact read <url|id> [--version N] [--out DIR [--force]]
+self-artifact export <url|id> [--version N] [--out FILE|-] [--force]   # all files of a version as one .zip
 self-artifact share <url|id> [--private] [--passcode - | --no-passcode]   # passcode from stdin
 self-artifact edit <url|id> --title "New name"
 self-artifact delete <url|id> --yes
@@ -191,6 +196,7 @@ Requests with a JSON body need `-H 'Content-Type: application/json'`. `$ID` is t
 | Rename or describe | `PATCH /api/artifacts/$ID` with `{"title": "…", "description": "…"}` |
 | Turn on the page database | `PATCH /api/artifacts/$ID` with `{"capabilities": {"db": true}}` |
 | Download a published file | `GET /api/artifacts/$ID/files/<path>?version=<n>` |
+| Download a version as a .zip | `GET /api/artifacts/$ID/zip?version=<n>` |
 | Delete, permanently | `DELETE /api/artifacts/$ID` |
 | Database: collections | `GET /api/artifacts/$ID/db` |
 | Database: list docs | `GET /api/artifacts/$ID/db/<collection>?limit=100&where=<URL-encoded JSON>` |

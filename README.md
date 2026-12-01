@@ -15,12 +15,13 @@ and it works from any agent.
 - **Sandboxed**: pages run in an opaque-origin sandbox and are served only from short-lived signed URLs. A page can't touch your session or the API.
 - **Agent-native**: a CLI, an MCP server (6 tools) and a Claude Code skill. Re-publishing the same path from either one updates the same artifact.
 - **Page database**: `<script src="_sa/runtime.js">` gives a page `window.artifact.db` for trackers, polls, shared checklists and similar.
+- **Export**: PDF (through the browser's print dialog) and Markdown for anyone who can view a page, plus the source files as a ZIP for the owner.
 - **Boring to run**: no npm dependencies and no database server. Files plus JSON live under `data/`. The Docker image is plain `node:alpine` plus the source.
 
 ```
  you / Claude Code ──publish──▶ self-artifact ──▶ data/artifacts/<id>/{meta.json, blobs/<sha256>, db.json}
                                      │
- browser ──▶ /a/<id>   viewer: title bar, versions, share, rename, delete
+ browser ──▶ /a/<id>   viewer: title bar, versions, share, export, rename, delete
                └─ <iframe sandbox src="/c/<id>/<version>/<signed-token>/index.html">
 ```
 
@@ -82,6 +83,7 @@ self-artifact publish report.html                            # same file again �
 | `list [-q text]` | your artifacts, newest first |
 | `info <url\|id>` | metadata and version history |
 | `read <url\|id> [--version N] [--path P] [--out DIR [--force]]` | print a file or download a version |
+| `export <url\|id> [--version N] [--out FILE\|DIR\|-] [--force]` | download a version's files as one `.zip` (`--out -`: to stdout) |
 | `share <url\|id> [--private] [--passcode CODE\|- / --no-passcode]` | anyone with the link / owner only; set or remove the passcode |
 | `edit <url\|id> --title … --description … --icon … --db/--no-db --passcode …/--no-passcode` | change metadata |
 | `delete <url\|id> [--yes]` | delete permanently |
@@ -217,6 +219,27 @@ for anyone but you, so their titles never reach link crawlers. Set `TZ` (for exa
 dependencies, using the bundled [Be Vietnam Pro](https://github.com/bettergui/BeVietnamPro)
 fonts (SIL Open Font License, `src/server/og/fonts/OFL.txt`).
 
+## Export
+
+The viewer has an Export menu: in **More** (⋯) for you, and as an **Export** button for people
+you share the link with.
+
+| Format | Who | What you get |
+|---|---|---|
+| PDF | anyone who can view | The page prints itself and the browser's print dialog opens. Choose **Save as PDF**. Colours and backgrounds print as on screen. The suggested file name is the artifact's title. |
+| Markdown (`.md`) | anyone who can view | Made in your browser from the page as it is on screen, after its scripts ran: headings, lists, tables, code blocks, links, images, and TeX from KaTeX. Hidden alternatives to what's shown, such as the other slides of a deck or the other tabs, are included. Hidden copies (a mobile menu), one-off hidden bits (an error message), buttons, and canvas or SVG drawings are not. Images and links to the artifact's own files become relative paths, which line up with the ZIP. |
+| Source files (`.zip`) | owner | Every file of the version on screen, exactly as published, in one folder named after the title and version in plain ASCII ("Đề xuất và kế hoạch Q4" v3 → `de-xuat-va-ke-hoach-q4-v3/`, in `de-xuat-va-ke-hoach-q4-v3.zip`). Also `self-artifact export <id>` and `GET /api/artifacts/<id>/zip`. |
+
+- PDF and Markdown go through the small script the server adds to each artifact page. When a
+  page can't answer (its entry isn't HTML), Markdown is made from the page source instead, and
+  the PDF option asks you to use **Open full page** and print from there.
+- A PDF prints what the page shows. Some slide decks show one slide at a time, so their PDF has
+  only that slide; Markdown has them all.
+- In Chrome and Edge, the PDF gets page numbers in place of the browser's own footer, because
+  that footer would print the page's temporary content link. Firefox and Safari print their own
+  header and footer when they're turned on in the print dialog, including that link: switch
+  them off before saving a PDF you plan to share.
+
 ## Security model
 
 - **One owner.** `ADMIN_TOKEN` is the API bearer token and the web login. An optional
@@ -243,6 +266,11 @@ fonts (SIL Open Font License, `src/server/og/fonts/OFL.txt`).
 - **Link sharing** relies on the unguessable artifact id (~124 random bits), plus the passcode
   when one is set. Unlock cookies are HMAC-signed, scoped to `/a/<id>`, bound to the current
   passcode and link epoch, `HttpOnly` and `SameSite=Lax`.
+- **Export** runs in the browser. The viewer asks its own artifact frame, by `postMessage`, to
+  print itself or to send a snapshot of its page. The frame's script answers only its parent
+  window, and the viewer treats the snapshot as data: it turns it into Markdown text and never
+  inserts it into a page. Exported Markdown contains no content links (the artifact's own files
+  become relative paths). The source ZIP is an owner-only API route.
 - **App pages** use a strict CSP (`script-src 'self'`, `frame-ancestors 'none'`, and
   similar) and make no third-party requests.
 - **Agent safety.** Database docs written by viewers are labelled as untrusted in MCP results.
@@ -287,6 +315,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: text/html' \
 | `PUT /api/artifacts/:id` | new version (`mode: merge\|replace`, `remove: [...]`, `baseVersion`) |
 | `GET / PATCH / DELETE /api/artifacts/:id` | details, metadata (`{title, description, icon, visibility, capabilities, passcode, revokeLinks}`), delete |
 | `GET /api/artifacts/:id/files/<path>?version=N` | download a file |
+| `GET /api/artifacts/:id/zip?version=N` | download all files of a version as a `.zip` |
 | `/api/artifacts/:id/db/<collection>/<doc>` | page database (GET, PUT, PATCH, POST, DELETE) |
 
 The full contract is in [docs/SPEC.md](docs/SPEC.md).

@@ -354,6 +354,27 @@ test('renderViewerPage (link viewer) has no owner controls', () => {
   assert.deepEqual(JSON.parse(dataBlock(html)), data);
 });
 
+test('renderViewerPage: Export (PDF and Markdown for everyone who can view, source ZIP for the owner)', () => {
+  const owner = renderViewerPage({ assetVersion: '1', data: { ...viewerData(), version: { ...viewerData().versions[1], entry: 'index.html' } } });
+  const more = owner.match(/<div class="popover menu" id="more-menu"[\s\S]*?<\/div>\n<\/div>/)[0];
+  for (const id of ['exp-pdf', 'exp-md', 'exp-zip']) assert.equal(count(more, `id="${id}"`), 1, `${id} in the More menu`);
+  assert.ok(more.includes(`href="/api/artifacts/${ID}/zip?version=2" download`), 'the ZIP is of the version on screen');
+  assert.ok(more.indexOf('id="exp-pdf"') < more.indexOf('id="act-delete"'));
+  assert.ok(!owner.includes('id="export-btn"'), 'owners use the More menu');
+
+  const viewer = renderViewerPage({ assetVersion: '1', data: linkViewerData() });
+  assert.equal(count(viewer, 'id="export-btn"'), 1);
+  assert.match(viewer, /<button class="btn btn-ghost btn-sm lv-export" id="export-btn" type="button" aria-haspopup="menu" aria-controls="export-menu"/);
+  const menu = viewer.match(/<div class="popover menu" id="export-menu"[\s\S]*?<\/div>/)[0];
+  assert.ok(menu.includes('id="exp-pdf"') && menu.includes('id="exp-md"'));
+  assert.ok(!viewer.includes('exp-zip') && !viewer.includes('/api/'), 'no source download for link viewers');
+
+  for (const html of [owner, viewer]) {
+    const scripts = html.match(/<script src="[^"]+"/g).map((t) => t.slice(13, -1).replace(/\?.*$/, ''));
+    assert.deepEqual(scripts, ['/assets/icons.js', '/assets/common.js', '/assets/viewer.js', '/assets/markdown.js', '/assets/export.js']);
+  }
+});
+
 test('renderViewerPage escapes hostile data and the JSON block round-trips', () => {
   const data = viewerData();
   data.artifact.title = HOSTILE;

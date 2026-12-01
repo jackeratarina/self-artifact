@@ -15,6 +15,7 @@ const COMMANDS = {
   list: cmd.list,
   info: cmd.info,
   read: cmd.read,
+  export: cmd.exportZip,
   share: cmd.share,
   edit: cmd.edit,
   delete: cmd.remove,

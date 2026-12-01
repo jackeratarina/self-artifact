@@ -232,6 +232,24 @@ test('page database: viewer writes through the runtime path, owner reads through
   assert.equal(viaPage.total, 2);
 });
 
+test('export: the CLI saves the server\'s zip under the name the server gives it', async () => {
+  write('zip-site/index.html', '<!doctype html><title>Phương án đổi CIDR</title><link rel="stylesheet" href="css/app.css">');
+  write('zip-site/css/app.css', 'body { color: #333 }\n'.repeat(100));
+  write('zip-site/img/dot.png', Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 0, 0, 0]));
+  const { artifact } = await runJson(['publish', path.join(work, 'zip-site'), '--json']);
+  const r = await run(['export', artifact.id]);
+  assert.equal(r.code, 0, r.stderr);
+  const name = 'phuong-an-doi-cidr-v1.zip';
+  assert.match(r.stdout, new RegExp(`^Saved ${name.replace(/\./g, '\\.')} \\(\\d+(?:\\.\\d)? (?:B|KB)\\) · v1\\n$`));
+  const res = await fetch(`${srv.url}/api/artifacts/${artifact.id}/zip`, { headers: { authorization: `Bearer ${TOKEN}` } });
+  assert.match(res.headers.get('content-disposition'), new RegExp(`^attachment; filename="${name.replace(/\./g, '\\.')}";`));
+  const saved = fs.readFileSync(path.join(work, name));
+  assert.deepEqual(saved.subarray(0, 4), Buffer.from('PK\x03\x04', 'latin1'));
+  assert.equal(saved.length, Buffer.from(await res.arrayBuffer()).length);
+  assert.ok(saved.includes('phuong-an-doi-cidr-v1/css/app.css'));
+  assert.ok(saved.includes('phuong-an-doi-cidr-v1/img/dot.png'));
+});
+
 test('MCP server shares the republish memory with the CLI', async () => {
   const page = write('mcp/page.html', '<!doctype html><title>MCP Page</title><p>one</p>');
   const viaCli = await runJson(['publish', page, '--json']);

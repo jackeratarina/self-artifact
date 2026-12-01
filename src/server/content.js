@@ -72,7 +72,8 @@ function sendExpired(app, res, id) {
   send(res, 403, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': HTML_NO_STORE }, html);
 }
 
-async function openBlob(app, meta, file) {
+/** Open a blob for reading, checking that it exists with the size its file record says. */
+export async function openBlob(app, meta, file) {
   let fh;
   try {
     fh = await fsp.open(app.store.blobPath(meta.id, file.sha256), 'r');
@@ -147,7 +148,7 @@ async function serveFile(app, req, res, meta, file) {
   res.end(req.method === 'HEAD' ? undefined : part);
 }
 
-async function readBlob(app, meta, file) {
+export async function readBlob(app, meta, file) {
   const fh = await openBlob(app, meta, file);
   try {
     return await fh.readFile();

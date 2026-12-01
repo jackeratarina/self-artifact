@@ -4,11 +4,13 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { parseArgs, intFlag, expectPositionals, UsageError, HelpRequest } from './args.js';
 import { loadSettings, normalizeServerUrl, saveLogin, forgetToken, configDir, CONFIG_FILE, readJsonObject, plainHttpWarning } from './config.js';
-import { createClient, ApiError } from './client.js';
+import { createClient, ApiError, MAX_FILE_BYTES } from './client.js';
 import { loadContext } from './context.js';
 import { publishArtifact, parseFileSpec } from './publish.js';
-import { pickVersion, pickFile, downloadVersion } from './download.js';
-import { parseArtifactRef, isTextType, formatBytes, formatDate, plural, isDbName, isValidToken, TOKEN_RULE, viewerUrl } from './refs.js';
+import { pickVersion, pickFile, downloadVersion, saveStreamed } from './download.js';
+import {
+  parseArtifactRef, isTextType, formatBytes, formatDate, plural, isDbName, isValidToken, TOKEN_RULE, viewerUrl, zipFileName,
+} from './refs.js';
 import { readStdin, promptLine, promptHidden, confirm, openInBrowser } from './io.js';
 import { protectedPathReason } from './guard.js';
 import { safeLine, safeBlock, safeJson } from './text.js';
@@ -359,6 +361,70 @@ export async function read(argv, env) {
   const bytes = await client.downloadFile(id, file.path, { version: v.version });
   // Raw bytes when redirected; on a terminal, control sequences in the file are escaped.
   await writeStdout(process.stdout.isTTY ? safeBlock(bytes.toString('utf8')) : bytes);
+  return 0;
+}
+
+// ---------------------------------------------------------------- export
+
+// The server stores a file uncompressed whenever deflating would not shrink it, so a version's
+// zip is at most its files plus a few KB of headers per file (paths are at most 512 characters).
+const zipLimit = (v) => Math.max(MAX_FILE_BYTES, (Number(v.size) || 0) + (v.files?.length || 0) * 8192 + 65536);
+
+/** Stream the zip of version `v` into sink → the number of bytes. */
+async function fetchZip(client, id, v, sink) {
+  try {
+    return await client.downloadZip(id, { version: v.version, maxBytes: zipLimit(v) }, sink);
+  } catch (err) {
+    // What a server from before zip export answers for any route it doesn't know.
+    if (err instanceof ApiError && err.status === 404 && err.message === 'no such API endpoint') {
+      throw new ApiError(`${client.server} can't export zip archives yet — update the server`, { code: 'not_supported' });
+    }
+    throw err;
+  }
+}
+
+/**
+ * Where `export` saves the archive, spelled for the "Saved …" line: the default name in the
+ * current directory, the default name inside --out DIR (an existing directory, or a path ending
+ * in a slash), or --out FILE as given.
+ */
+async function zipTarget(outFlag, name) {
+  if (outFlag === undefined) return name;
+  if (/[\\/]$/.test(outFlag)) return path.join(outFlag, name);
+  const st = await fsp.stat(outFlag).catch(() => null);
+  return st?.isDirectory() ? path.join(outFlag, name) : outFlag;
+}
+
+export async function exportZip(argv, env) {
+  const usage = 'self-artifact export <id|url> [--version N] [--out FILE|-] [--force]';
+  const { flags, positionals } = parse('export', argv, { string: ['version', 'out'], boolean: ['force'] });
+  expectPositionals(positionals, { min: 1, max: 1, usage });
+  const id = requireRef(positionals[0]);
+  const version = intFlag(flags, 'version', { min: 1 });
+  const toStdout = flags.out === '-';
+  if (toStdout && flags.force) throw new UsageError('--force does not apply to --out - (stdout)');
+  if (toStdout && process.stdout.isTTY) {
+    throw new Error('refusing to write a zip archive to the terminal — redirect stdout or use --out FILE');
+  }
+  const { client, settings } = loadContext({ env });
+  const detail = await withArtifact(id, () => client.getArtifact(id));
+  const v = pickVersion(detail, version);
+  // It goes into the file name, and names from the server are not trusted ("../" …).
+  if (!Number.isSafeInteger(v.version) || v.version < 1) {
+    throw new ApiError(`the server sent an invalid version number for artifact ${id}`, { code: 'bad_response' });
+  }
+  // The version is asked for by number, so a publish in the meantime can't change what is saved.
+  const download = (sink) => withArtifact(id, () => fetchZip(client, id, v, sink));
+  if (toStdout) {
+    await download(writeStdout);
+    return 0;
+  }
+  const shown = await zipTarget(flags.out, zipFileName(detail.title, v.version));
+  const target = path.resolve(shown);
+  const reason = await protectedPathReason(target, { configDir: settings.dir });
+  if (reason) throw new Error(`refusing to write ${target}: ${reason}`);
+  const size = await saveStreamed(target, { overwrite: Boolean(flags.force) }, download);
+  out(`Saved ${shown} (${formatBytes(size)}) · v${v.version}`);
   return 0;
 }
 

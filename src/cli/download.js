@@ -1,4 +1,5 @@
-// Reading artifact files (shared by `self-artifact read` and the MCP `read_artifact` tool).
+// Reading artifact files (shared by `self-artifact read` and the MCP `read_artifact` tool) and
+// saving downloads (`self-artifact export`).
 //
 // Downloads treat both the server (file names) and the local tree (symlinks, hard links,
 // existing files) as untrusted: every path is checked before anything is written, existing
@@ -77,29 +78,73 @@ async function mkdirInside(realRoot, root, dir) {
   }
 }
 
+/** A new temp file name in the target's directory (created with O_EXCL, so nothing is followed). */
+const tempFor = (target) => path.join(path.dirname(target), `.sa-${crypto.randomBytes(8).toString('hex')}.tmp`);
+
 /**
- * Write via a new temp file in the target's directory + rename (never through an existing
- * link). Without `overwrite`, link() moves it into place only if nothing exists there.
+ * Move a finished temp file to `target` by rename, which replaces a link instead of writing
+ * through it. Without `overwrite`, link() moves it into place only if nothing exists there.
  */
+async function moveIntoPlace(tmp, target, overwrite, hint) {
+  if (overwrite) {
+    await fsp.rename(tmp, target);
+    return;
+  }
+  try {
+    await fsp.link(tmp, target); // atomic "create unless it exists"
+  } catch (err) {
+    if (err.code === 'EEXIST') throw new Error(`refusing to replace ${target}: it already exists (${hint})`);
+    if (!['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV', 'EMLINK'].includes(err.code)) throw err;
+    // No hard links on this filesystem: check, then rename.
+    if (await lstatOrNull(target)) throw new Error(`refusing to replace ${target}: it already exists (${hint})`);
+    await fsp.rename(tmp, target);
+    return;
+  }
+  await fsp.unlink(tmp);
+}
+
+/** Write via a new temp file + moveIntoPlace (never through an existing link). */
 async function writeFresh(target, bytes, overwrite, hint) {
-  const tmp = path.join(path.dirname(target), `.sa-${crypto.randomBytes(8).toString('hex')}.tmp`);
+  const tmp = tempFor(target);
   await fsp.writeFile(tmp, bytes, { flag: 'wx' }); // O_EXCL: fails rather than follow anything
   try {
-    if (overwrite) {
-      await fsp.rename(tmp, target);
-      return;
-    }
+    await moveIntoPlace(tmp, target, overwrite, hint);
+  } catch (err) {
+    await fsp.rm(tmp, { force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+/**
+ * Save a streamed download as `target`: fill(write) hands the chunks to write(chunk) (await
+ * each), which appends them to a new temp file next to `target`; only a complete download is
+ * moved into place (moveIntoPlace), so a failed one leaves nothing behind. Refused before fill()
+ * runs when the directory is missing, or `target` is a directory or exists (unless `overwrite`).
+ * @returns {Promise<number>} the number of bytes saved
+ */
+export async function saveStreamed(target, { overwrite = false, hint = 'pass --force to replace it' }, fill) {
+  const dir = path.dirname(target);
+  const dirStat = await fsp.stat(dir).catch(() => null);
+  if (!dirStat?.isDirectory()) {
+    throw new Error(`refusing to write ${target}: ${dir} ${dirStat ? 'is not a directory' : 'does not exist'}`);
+  }
+  const existing = await lstatOrNull(target);
+  if (existing?.isDirectory()) throw new Error(`refusing to replace ${target}: it is a directory`);
+  if (existing && !overwrite) throw new Error(`refusing to replace ${target}: it already exists (${hint})`);
+  const tmp = tempFor(target);
+  const fh = await fsp.open(tmp, 'wx');
+  let size = 0;
+  try {
     try {
-      await fsp.link(tmp, target); // atomic "create unless it exists"
-    } catch (err) {
-      if (err.code === 'EEXIST') throw new Error(`refusing to replace ${target}: it already exists (${hint})`);
-      if (!['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV', 'EMLINK'].includes(err.code)) throw err;
-      // No hard links on this filesystem: check, then rename.
-      if (await lstatOrNull(target)) throw new Error(`refusing to replace ${target}: it already exists (${hint})`);
-      await fsp.rename(tmp, target);
-      return;
+      await fill(async (chunk) => {
+        for (let done = 0; done < chunk.byteLength;) done += (await fh.write(chunk, done)).bytesWritten;
+        size += chunk.byteLength;
+      });
+    } finally {
+      await fh.close();
     }
-    await fsp.unlink(tmp);
+    await moveIntoPlace(tmp, target, overwrite, hint);
+    return size;
   } catch (err) {
     await fsp.rm(tmp, { force: true }).catch(() => {});
     throw err;

@@ -64,6 +64,26 @@ function networkReason(err) {
 const enc = encodeURIComponent;
 const encPath = (p) => String(p).split('/').map(enc).join('/');
 
+/** Carries an error thrown by a download's sink (a local write), so it isn't reported as a network error. */
+class SinkError extends Error {
+  constructor(cause) {
+    super(cause?.message, { cause });
+  }
+}
+
+/** An AbortSignal that times out when arm() is not called again within `ms`; stop() pauses it. */
+function idleSignal(ms) {
+  const controller = new AbortController();
+  let timer = null;
+  const stop = () => clearTimeout(timer);
+  const arm = () => {
+    stop();
+    timer = setTimeout(() => controller.abort(new DOMException('The operation timed out.', 'TimeoutError')), ms);
+  };
+  arm();
+  return { signal: controller.signal, arm, stop };
+}
+
 /**
  * @param {{ server: string, token?: string|null, fetch?: typeof fetch, timeoutMs?: number,
  *           signal?: AbortSignal, maxJsonBytes?: number, maxFileBytes?: number }} options
@@ -106,6 +126,42 @@ export function createClient({
     return Buffer.concat(chunks, total);
   }
 
+  /**
+   * Hand a response body to `sink` chunk by chunk (each call awaited), refusing more than `max`
+   * bytes. The idle clock only runs while waiting for the server. → the number of bytes
+   */
+  async function streamBody(res, sink, max, idle) {
+    const declared = Number(res.headers.get('content-length'));
+    if (Number.isFinite(declared) && declared > max) {
+      await res.body?.cancel().catch(() => {});
+      throw tooLarge('download', max, res.status);
+    }
+    if (!res.body) return 0;
+    const reader = res.body.getReader();
+    let total = 0;
+    try {
+      for (;;) {
+        idle.arm();
+        const { done, value } = await reader.read().catch((err) => {
+          if (err?.name === 'TimeoutError' || err?.name === 'AbortError') throw err;
+          throw new ApiError(`the download from ${server} broke off (${networkReason(err)})`, { code: 'network' });
+        });
+        idle.stop();
+        if (done) return total;
+        total += value.byteLength;
+        if (total > max) throw tooLarge('download', max, res.status);
+        try {
+          await sink(value);
+        } catch (err) {
+          throw new SinkError(err);
+        }
+      }
+    } catch (err) {
+      await reader.cancel().catch(() => {});
+      throw err;
+    }
+  }
+
   async function toApiError(res) {
     let body = null;
     try {
@@ -126,10 +182,14 @@ export function createClient({
   /**
    * @param {string} method
    * @param {string} apiPath path starting with /api/
-   * @param {{ query?: object, body?: any, raw?: boolean, timeout?: number }} [opts]
+   * @param {{ query?: object, body?: any, raw?: boolean, sink?: (chunk: Uint8Array) => any,
+   *           maxBytes?: number, timeout?: number }} [opts]
    *   raw: return the response bytes as a Buffer instead of parsed JSON.
+   *   sink: stream the response bytes into sink(chunk) instead (awaited, so a slow disk slows the
+   *   download) and return their number; at most `maxBytes` (default maxFileBytes). A streamed
+   *   download only times out when no data arrives for `timeout` ms, however long it takes.
    */
-  async function request(method, apiPath, { query, body, raw = false, timeout = timeoutMs } = {}) {
+  async function request(method, apiPath, { query, body, raw = false, sink, maxBytes = maxFileBytes, timeout = timeoutMs } = {}) {
     let url = server + apiPath;
     if (query) {
       const qs = new URLSearchParams();
@@ -139,14 +199,15 @@ export function createClient({
       const s = qs.toString();
       if (s) url += `?${s}`;
     }
-    const headers = { accept: raw ? '*/*' : 'application/json', 'user-agent': `self-artifact-cli/${VERSION}` };
+    const headers = { accept: raw || sink ? '*/*' : 'application/json', 'user-agent': `self-artifact-cli/${VERSION}` };
     if (token) headers.authorization = `Bearer ${token}`;
     let payload;
     if (body !== undefined) {
       headers['content-type'] = 'application/json';
       payload = JSON.stringify(body);
     }
-    const signals = [AbortSignal.timeout(timeout)];
+    const idle = sink ? idleSignal(timeout) : null;
+    const signals = [idle ? idle.signal : AbortSignal.timeout(timeout)];
     if (signal) signals.push(signal);
 
     try {
@@ -171,6 +232,7 @@ export function createClient({
         throw new ApiError(`the server redirected the request (${res.status})${hint}`, { status: res.status, code: 'redirect' });
       }
       if (!res.ok) throw await toApiError(res);
+      if (sink) return await streamBody(res, sink, maxBytes, idle);
       if (raw) return await readBody(res, maxFileBytes, 'file');
       if (res.status === 204) {
         await res.body?.cancel().catch(() => {});
@@ -184,12 +246,15 @@ export function createClient({
         throw new ApiError(`unexpected non-JSON response from ${server}${apiPath} (is this a self-artifact server?)`, { status: res.status, code: 'bad_response' });
       }
     } catch (err) {
+      if (err instanceof SinkError) throw err.cause;
       if (err instanceof ApiError) throw err;
       if (err?.name === 'TimeoutError') {
         throw new ApiError(`request to ${server} timed out after ${Math.round(timeout / 1000)}s`, { code: 'timeout' });
       }
       if (err?.name === 'AbortError') throw new ApiError('request cancelled', { code: 'aborted' });
       throw new ApiError(`cannot reach ${server} (${networkReason(err)})`, { code: 'network' });
+    } finally {
+      idle?.stop();
     }
   }
 
@@ -221,6 +286,11 @@ export function createClient({
       if (problem) throw new ApiError(`invalid file path "${filePath}": path ${problem}`, { code: 'bad_path' });
       return request('GET', `${art(id)}/files/${encPath(filePath)}`, { query: { version }, raw: true, timeout: LONG_TIMEOUT_MS });
     },
+    /**
+     * Stream a version (default: latest) as a zip archive into sink(chunk), awaited per chunk;
+     * → the number of bytes. maxBytes: refuse a bigger archive (default maxFileBytes).
+     */
+    downloadZip: (id, { version, maxBytes } = {}, sink) => request('GET', `${art(id)}/zip`, { query: { version }, sink, maxBytes }),
     db: {
       collections: async (id) => request('GET', db(id)),
       list: async (id, col, { limit, offset, where } = {}) => request('GET', db(id, col), {

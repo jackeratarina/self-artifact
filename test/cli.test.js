@@ -12,8 +12,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { startFakeServer, FAKE_TOKEN } from './helpers/fake-server.js';
 import { createClient, ApiError } from '../src/cli/client.js';
 import { isLocalHost, plainHttpWarning } from '../src/cli/config.js';
-import { localPathProblem, isDbName, viewerUrl } from '../src/cli/refs.js';
+import { localPathProblem, isDbName, viewerUrl, formatBytes } from '../src/cli/refs.js';
 import { safeLine, safeBlock, safeJson } from '../src/cli/text.js';
+import { readZip } from './helpers/zip-reader.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BIN = path.join(ROOT, 'bin', 'self-artifact.js');
@@ -49,12 +50,12 @@ after(async () => {
   if (tmp) fs.rmSync(tmp, { recursive: true, force: true });
 });
 
-function run(args, { config, env = {}, input, cwd = work } = {}) {
+function run(args, { config, env = {}, input, cwd = work, bin = BIN } = {}) {
   const fullEnv = { PATH: process.env.PATH, HOME: path.join(tmp, 'home'), SELF_ARTIFACT_CONFIG_DIR: config, ...env };
   for (const k of Object.keys(fullEnv)) if (fullEnv[k] === undefined) delete fullEnv[k];
   assert.ok(fullEnv.SELF_ARTIFACT_CONFIG_DIR, 'tests must always set SELF_ARTIFACT_CONFIG_DIR');
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [BIN, ...args], { cwd, env: fullEnv, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, [bin, ...args], { cwd, env: fullEnv, stdio: ['pipe', 'pipe', 'pipe'] });
     const out = [];
     const err = [];
     child.stdout.on('data', (d) => out.push(d));
@@ -733,6 +734,188 @@ test('read --out never overwrites without --force and never writes through links
   assert.match(intoConfig.stderr, /inside the self-artifact config directory/);
 });
 
+/** Publish "Đề xuất và kế hoạch Q4" twice (v1: page "one", v2: page "two"); both versions have img/pic.png. */
+async function publishForExport(config, dir) {
+  write(`${dir}/page.html`, '<title>Đề xuất và kế hoạch Q4</title><p>one</p>');
+  write(`${dir}/pic.png`, Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]));
+  const p = published(await run(['publish', `${dir}/page.html`, '--file', `img/pic.png=${dir}/pic.png`], { config }));
+  write(`${dir}/page.html`, '<title>Đề xuất và kế hoạch Q4</title><p>two</p>');
+  assert.equal(published(await run(['publish', `${dir}/page.html`], { config })).version, 2);
+  return p;
+}
+
+const zipRequests = (id) => fake.find('GET', `/api/artifacts/${id}/zip`);
+
+test('export saves ./<slug>-v<N>.zip, refuses to overwrite without --force, and takes --version and --out', async () => {
+  const config = loggedIn();
+  const p = await publishForExport(config, 'exp');
+  const dir = fs.mkdtempSync(path.join(tmp, 'export-'));
+  const name = 'de-xuat-va-ke-hoach-q4-v2.zip';
+
+  let r = await run(['export', p.id], { config, cwd: dir });
+  assert.equal(r.code, 0, r.stderr);
+  const saved = fs.readFileSync(path.join(dir, name));
+  assert.equal(r.stdout, `Saved ${name} (${formatBytes(saved.length)}) · v2\n`);
+  assert.equal(r.stderr, '');
+  assert.deepEqual(saved, fake.lastZip, 'the bytes the server sent, unchanged');
+  const entries = readZip(saved);
+  assert.deepEqual(entries.map((e) => e.name), ['de-xuat-va-ke-hoach-q4-v2/img/pic.png', 'de-xuat-va-ke-hoach-q4-v2/index.html']);
+  assert.equal(entries[1].content.toString(), '<title>Đề xuất và kế hoạch Q4</title><p>two</p>');
+  assert.deepEqual(zipRequests(p.id).at(-1).query, { version: '2' }, 'asks for the version the file is named after');
+
+  // An existing file is refused before anything is downloaded; nothing changes, no temp file is left.
+  const asked = zipRequests(p.id).length;
+  r = await run(['export', p.id], { config, cwd: dir });
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, new RegExp(`^self-artifact: refusing to replace .*${name.replace(/\./g, '\\.')}: it already exists \\(pass --force to replace it\\)\\n$`));
+  assert.equal(zipRequests(p.id).length, asked);
+  assert.deepEqual(fs.readdirSync(dir), [name]);
+  assert.deepEqual(fs.readFileSync(path.join(dir, name)), saved);
+
+  fs.writeFileSync(path.join(dir, name), 'old');
+  r = await run(['export', p.id, '--force'], { config, cwd: dir });
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(fs.readFileSync(path.join(dir, name)), fake.lastZip);
+  assert.deepEqual(fs.readdirSync(dir), [name]);
+
+  // --version and --out FILE (a URL works as the reference too).
+  r = await run(['export', p.url, '--version', '1', '--out', 'first.zip'], { config, cwd: dir });
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.stdout, `Saved first.zip (${formatBytes(fs.statSync(path.join(dir, 'first.zip')).size)}) · v1\n`);
+  const v1 = readZip(fs.readFileSync(path.join(dir, 'first.zip')));
+  assert.deepEqual(v1.map((e) => e.name), ['de-xuat-va-ke-hoach-q4-v1/img/pic.png', 'de-xuat-va-ke-hoach-q4-v1/index.html']);
+  assert.equal(v1[1].content.toString(), '<title>Đề xuất và kế hoạch Q4</title><p>one</p>');
+
+  // --out DIR (an existing directory, or a path ending in "/") gets the default name inside.
+  fs.mkdirSync(path.join(dir, 'sub'));
+  for (const out of ['sub', `sub${path.sep}`]) {
+    fs.rmSync(path.join(dir, 'sub', name), { force: true });
+    r = await run(['export', p.id, '--out', out], { config, cwd: dir });
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stdout, new RegExp(`^Saved sub[\\\\/]${name.replace(/\./g, '\\.')} \\(`));
+    assert.deepEqual(fs.readdirSync(path.join(dir, 'sub')), [name]);
+  }
+  r = await run(['export', p.id, '--out', path.join(dir, 'sub', name)], { config, cwd: dir });
+  assert.equal(r.code, 1, 'an explicit --out FILE that exists is refused too');
+  assert.match(r.stderr, /already exists \(pass --force to replace it\)/);
+
+  // Help.
+  r = await run(['export', '--help'], { config });
+  assert.equal(r.code, 0);
+  assert.match(r.stdout, /^Usage: self-artifact export <id\|url> \[--version N\] \[--out FILE\|-\] \[--force\]\n/);
+  assert.match((await run(['help'], { config })).stdout, /\n {2}export <id\|url> \[--version N\] \[--out FILE\|-\] \[--force\]\n/);
+});
+
+test('export refuses bad targets and unknown versions before downloading anything', async () => {
+  const config = loggedIn();
+  const p = await publishForExport(config, 'exp-bad');
+  const dir = fs.mkdtempSync(path.join(tmp, 'export-'));
+  const asked = zipRequests(p.id).length;
+  const cases = [
+    [['--version', '9'], /^self-artifact: artifact [a-z0-9]{24} has no version 9 \(latest is v2\)$/m],
+    [['--out', path.join(dir, 'missing', 'x.zip')], /refusing to write .*x\.zip: .*missing does not exist/],
+    [['--out', path.join(config, 'x.zip')], /refusing to write .*: it is inside the self-artifact config directory/],
+    [['--out', path.join(tmp, '.hidden-export', 'x.zip')], /refusing to write .*: its path contains the hidden segment "\.hidden-export"/],
+  ];
+  for (const [args, re] of cases) {
+    const r = await run(['export', p.id, ...args], { config, cwd: dir });
+    assert.equal(r.code, 1, `${args.join(' ')}: ${r.stderr}`);
+    assert.match(r.stderr, re);
+  }
+  assert.equal(zipRequests(p.id).length, asked);
+  assert.deepEqual(fs.readdirSync(dir), []);
+  assert.equal(fs.existsSync(path.join(tmp, '.hidden-export')), false);
+
+  const unknown = await run(['export', 'zzzzzzzzzzzzzzzzzzzzzzzz'], { config, cwd: dir });
+  assert.equal(unknown.code, 1);
+  assert.match(unknown.stderr, /artifact zzzzzzzzzzzzzzzzzzzzzzzz not found/);
+
+  // The version number becomes part of the file name: a crafted one is refused.
+  fake.setDetailHook((d) => ({ ...d, latest: '../../evil', versions: d.versions.map((x) => ({ ...x, version: '../../evil' })) }));
+  try {
+    const r = await run(['export', p.id], { config, cwd: dir });
+    assert.equal(r.code, 1);
+    assert.match(r.stderr, new RegExp(`^self-artifact: the server sent an invalid version number for artifact ${p.id}\\n$`));
+  } finally {
+    fake.setDetailHook(null);
+  }
+  assert.equal(zipRequests(p.id).length, asked);
+  assert.deepEqual(fs.readdirSync(dir), []);
+  assert.deepEqual(fs.readdirSync(tmp).filter((f) => f.includes('evil')), []);
+  for (const [args, re] of [[[], /missing argument/], [[p.id, '--version', '0'], /--version must be between 1/],
+    [[p.id, '--out'], /--out requires a value/], [[p.id, '--out', '-', '--force'], /--force does not apply to --out -/]]) {
+    const r = await run(['export', ...args], { config, cwd: dir });
+    assert.equal(r.code, 2, `${args.join(' ')}: ${r.stderr}`);
+    assert.match(r.stderr, re);
+  }
+});
+
+test('export --out - streams the archive to stdout, but never to a terminal', async () => {
+  const config = loggedIn();
+  const p = await publishForExport(config, 'exp-stdout');
+  const dir = fs.mkdtempSync(path.join(tmp, 'export-'));
+  const r = await run(['export', p.id, '--out', '-'], { config, cwd: dir });
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.stderr, '');
+  assert.deepEqual(r.stdoutBuf, fake.lastZip);
+  assert.equal(readZip(r.stdoutBuf).length, 2);
+  assert.deepEqual(fs.readdirSync(dir), [], 'nothing is written to disk');
+
+  const probe = path.join(tmp, 'tty-stdout-probe.mjs');
+  fs.writeFileSync(probe, `
+    Object.defineProperty(process.stdout, 'isTTY', { value: true });
+    const { main } = await import(${JSON.stringify(pathToFileURL(path.join(ROOT, 'src/cli/main.js')).href)});
+    const code = await main(process.argv.slice(2));
+    if (typeof code === 'number') process.exitCode = code;
+  `);
+  const asked = zipRequests(p.id).length;
+  const tty = await run(['export', p.id, '--out', '-'], { config, cwd: dir, bin: probe });
+  assert.equal(tty.code, 1);
+  assert.equal(tty.stdout, '');
+  assert.match(tty.stderr, /^self-artifact: refusing to write a zip archive to the terminal — redirect stdout or use --out FILE\n$/);
+  assert.equal(zipRequests(p.id).length, asked);
+});
+
+test('a failed export leaves nothing behind; a server without zip export says so', async () => {
+  const config = loggedIn();
+  const p = await publishForExport(config, 'exp-fail');
+  const dir = fs.mkdtempSync(path.join(tmp, 'export-'));
+  const name = 'de-xuat-va-ke-hoach-q4-v2.zip';
+  fake.setZipCutoff(60);
+  try {
+    let r = await run(['export', p.id], { config, cwd: dir });
+    assert.equal(r.code, 1);
+    assert.match(r.stderr, /^self-artifact: the download from http:\/\/127\.0\.0\.1:\d+ broke off \(connection closed unexpectedly\)\n$/);
+    assert.deepEqual(fs.readdirSync(dir), [], 'no partial zip and no temp file');
+    fs.writeFileSync(path.join(dir, name), 'keep me');
+    r = await run(['export', p.id, '--force'], { config, cwd: dir });
+    assert.equal(r.code, 1);
+    assert.deepEqual(fs.readdirSync(dir), [name]);
+    assert.equal(fs.readFileSync(path.join(dir, name), 'utf8'), 'keep me', 'the old file survives a failed --force');
+  } finally {
+    fake.setZipCutoff(null);
+  }
+  fake.setOverride((method, p2) => (p2.endsWith('/zip') ? [404, { error: 'not_found', message: 'no such API endpoint' }] : null));
+  try {
+    const r = await run(['export', p.id, '--out', 'new.zip'], { config, cwd: dir });
+    assert.equal(r.code, 1);
+    assert.match(r.stderr, /^self-artifact: http:\/\/127\.0\.0\.1:\d+ can't export zip archives yet — update the server\n$/);
+    assert.equal(fs.existsSync(path.join(dir, 'new.zip')), false);
+  } finally {
+    fake.setOverride(null);
+  }
+  // The artifact was deleted between the lookup and the download.
+  fake.setOverride((method, p2) => (p2.endsWith('/zip') ? [404, { error: 'not_found', message: 'artifact not found' }] : null));
+  try {
+    const r = await run(['export', p.id, '--out', 'new.zip'], { config, cwd: dir });
+    assert.equal(r.code, 1);
+    assert.match(r.stderr, new RegExp(`^self-artifact: artifact ${p.id} not found\\n$`));
+  } finally {
+    fake.setOverride(null);
+  }
+  assert.deepEqual(fs.readdirSync(dir), [name]);
+});
+
 test('share, edit and delete', async () => {
   const config = loggedIn();
   const file = write('sed/page.html', '<title>Share me</title>');
@@ -1336,6 +1519,56 @@ test('responses are size-capped by Content-Length and by streamed bytes', async 
     assert.equal((await roomy.downloadFile(id, 'x.bin')).length, 8192);
     assert.equal((await roomy.getArtifact(id)).id.length, 4096);
   } finally {
+    server.close();
+  }
+});
+
+test('streamed zip downloads: capped, timed out only by a stalled server, local errors passed on as they are', async () => {
+  const id = 'bbbbbbbbbbbbbbbbbbbbbbbb';
+  const chunk = Buffer.alloc(4096, 'z');
+  const server = http.createServer(async (req, res) => {
+    const u = new URL(req.url, 'http://x');
+    if (u.pathname !== `/api/artifacts/${id}/zip`) {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/zip' }); // chunked, like the real server
+    const mode = u.searchParams.get('version');
+    if (mode === '1') { // slow but steady: 600 ms in all, never 400 ms without data
+      for (let i = 0; i < 6; i++) {
+        res.write(chunk.subarray(0, 1000));
+        await sleep(100);
+      }
+      res.end();
+    } else if (mode === '2') { // stalls after the first chunk
+      res.write(chunk);
+    } else {
+      res.write(chunk);
+      res.end(chunk);
+    }
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const got = [];
+    const client = createClient({ server: base, token: FAKE_TOKEN });
+    assert.equal(await client.downloadZip(id, {}, (c) => { got.push(Buffer.from(c)); }), 8192);
+    assert.deepEqual(Buffer.concat(got), Buffer.concat([chunk, chunk]));
+
+    const tight = createClient({ server: base, token: FAKE_TOKEN, maxFileBytes: 6000 });
+    await assert.rejects(tight.downloadZip(id, {}, () => {}),
+      (err) => err.code === 'response_too_large' && err.message === `the download from ${base} is larger than 5.9 KB`);
+    assert.equal(await tight.downloadZip(id, { maxBytes: 10_000 }, () => {}), 8192, 'maxBytes raises the cap for one download');
+
+    const quick = createClient({ server: base, token: FAKE_TOKEN, timeoutMs: 400 });
+    assert.equal(await quick.downloadZip(id, { version: 1 }, () => {}), 6000, 'the timeout is per wait, not for the whole transfer');
+    await assert.rejects(quick.downloadZip(id, { version: 2 }, () => {}), (err) => err.code === 'timeout');
+
+    const diskFull = Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+    await assert.rejects(client.downloadZip(id, {}, () => { throw diskFull; }), (err) => err === diskFull);
+  } finally {
+    server.closeAllConnections();
     server.close();
   }
 });

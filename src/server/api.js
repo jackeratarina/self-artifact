@@ -1,13 +1,14 @@
 // JSON API: /api/me, /api/login, /api/logout, /api/artifacts[...]
 import {
-  HttpError, badRequest, notFound, methodNotAllowed, readBody, readJson, parseJsonBuffer, sendJson,
+  HttpError, badRequest, notFound, tooLarge, methodNotAllowed, readBody, readJson, parseJsonBuffer, sendJson,
   sendNoContent, mediaType, intParam, decodeSegment, hasBody,
 } from './http.js';
 import { ID_RE, VERSION_RE } from './validate.js';
 import { rateLimited } from './auth.js';
 import { parsePublishJson, parsePublishRaw, createArtifact, updateArtifact, patchArtifact } from './publish.js';
 import { handleDbRequest } from './db.js';
-import { streamBlob } from './content.js';
+import { streamBlob, openBlob, readBlob } from './content.js';
+import { planZip, writeZip, slugify, ZipLimitError, ZipAbortedError } from './zip.js';
 
 export function summary(settings, meta) {
   const latest = meta.versions[meta.versions.length - 1];
@@ -83,16 +84,22 @@ function downloadName(p) {
   return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(base)}`;
 }
 
+/** The version named by ?version= (default: the latest). */
+function versionParam(meta, query) {
+  const raw = query.get('version');
+  let ver;
+  if (raw === null || raw === '') ver = meta.versions[meta.versions.length - 1];
+  else if (VERSION_RE.test(raw)) ver = meta.versions.find((v) => v.version === Number(raw));
+  else throw badRequest('version must be a positive integer');
+  if (!ver) throw notFound('version not found');
+  return ver;
+}
+
 async function downloadFile(app, req, res, ctx, meta, rawSegments) {
   const segs = rawSegments.map(decodeSegment);
   if (segs.length === 0 || segs.some((s) => s === null || s === '')) throw notFound('file not found');
   const p = segs.join('/');
-  const vRaw = ctx.query.get('version');
-  let ver;
-  if (vRaw === null || vRaw === '') ver = meta.versions[meta.versions.length - 1];
-  else if (VERSION_RE.test(vRaw)) ver = meta.versions.find((v) => v.version === Number(vRaw));
-  else throw badRequest('version must be a positive integer');
-  if (!ver) throw notFound('version not found');
+  const ver = versionParam(meta, ctx.query);
   const file = ver.files.find((f) => f.path === p);
   if (!file) throw notFound('file not found');
   await streamBlob(app, req, res, meta, file, 200, {
@@ -102,6 +109,44 @@ async function downloadFile(app, req, res, ctx, meta, rawSegments) {
     'X-Content-Type-Options': 'nosniff',
     'Cache-Control': 'no-store',
   }, null);
+}
+
+/** All files of a version as <slug>-v<N>.zip, under the folder <slug>-v<N>/. */
+async function downloadZip(app, req, res, ctx, meta) {
+  const ver = versionParam(meta, ctx.query);
+  const folder = `${slugify(meta.title)}-v${ver.version}`;
+  const files = ver.files.map((f) => ({ path: f.path, size: f.size, type: f.type, read: () => readBlob(app, meta, f) }));
+  let plan;
+  try {
+    plan = planZip(files, { folder, date: new Date(ver.createdAt) });
+  } catch (err) {
+    throw err instanceof ZipLimitError ? tooLarge(err.message) : err;
+  }
+  // There is no Content-Length to warn the client (it is only known after compressing), so a
+  // missing or damaged blob has to fail here, as a JSON error, not halfway through the download.
+  for (const f of ver.files) await (await openBlob(app, meta, f)).close();
+  res.writeHead(200, {
+    'Content-Type': 'application/zip',
+    'Content-Disposition': downloadName(`${folder}.zip`),
+    'Content-Security-Policy': 'sandbox',
+    'X-Content-Type-Options': 'nosniff',
+    'Cache-Control': 'no-store',
+  });
+  if (req.method === 'HEAD') {
+    res.end();
+    return;
+  }
+  try {
+    await writeZip(res, plan);
+    res.end();
+  } catch (err) {
+    // The 200 is out: cutting the connection is the only way to make it a failed download rather
+    // than a damaged archive. A client that went away is not worth a log line.
+    if (!(err instanceof ZipAbortedError)) {
+      app.logger.error(`zip of artifact ${meta.id} v${ver.version} broke off: ${err && err.stack ? err.stack : err}`);
+    }
+    res.destroy();
+  }
 }
 
 export async function handleApi(app, req, res, ctx) {
@@ -194,6 +239,14 @@ export async function handleApi(app, req, res, ctx) {
     const meta = store.get(id);
     if (!meta) throw notFound('artifact not found');
     return downloadFile(app, req, res, ctx, meta, segs.slice(3));
+  }
+
+  if (segs[2] === 'zip' && segs.length === 3) {
+    if (!isGet) throw methodNotAllowed(['GET', 'HEAD']);
+    owner();
+    const meta = store.get(id);
+    if (!meta) throw notFound('artifact not found');
+    return downloadZip(app, req, res, ctx, meta);
   }
 
   if (segs[2] === 'db') {

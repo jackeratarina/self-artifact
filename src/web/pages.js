@@ -126,6 +126,10 @@ const UI_ICONS = {
   search: '<circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/>',
   logout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="m16 17 5-5-5-5"/><path d="M21 12H9"/>',
   history: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/>',
+  download: '<path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/>',
+  printer: '<path d="M6 9V3h12v6"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8" rx="1"/>',
+  doc: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M9 13h6"/><path d="M9 17h6"/>',
+  archive: '<rect x="3" y="3" width="18" height="5" rx="1"/><path d="M5 8v11a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/>',
   key: '<path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/>',
 };
 
@@ -381,6 +385,16 @@ function passcodeBox(passcode, texts) {
 </div>`;
 }
 
+/**
+ * Export menu items (export.js): PDF and Markdown for everyone who can view the artifact, the
+ * source files as a .zip only for the owner (zipUrl).
+ */
+function exportItems(zipUrl, { head = true } = {}) {
+  return `${head ? '<div class="menu-head" role="presentation">Export</div>\n' : ''}<button class="menu-item" id="exp-pdf" type="button" role="menuitem">${uiIcon('printer')}<span>PDF document (.pdf)</span></button>
+<button class="menu-item" id="exp-md" type="button" role="menuitem">${uiIcon('doc')}<span>Markdown (.md)</span></button>
+${zipUrl ? `<a class="menu-item" id="exp-zip" role="menuitem" href="${esc(zipUrl)}" download>${uiIcon('archive')}<span>Source files (.zip)</span></a>\n` : ''}`;
+}
+
 function ownerBar({ id, title, tile, current, latest, versions, shared, passcode, rawUrl, shareUrl }) {
   const base = `/a/${encodeURIComponent(id)}`;
   const items = versions
@@ -433,6 +447,7 @@ ${passcodeBox(passcode, texts)}
 <button class="menu-item" id="act-copy" type="button" role="menuitem">${uiIcon('link')}<span>Copy link</span></button>
 <a class="menu-item only-narrow" role="menuitem" href="${esc(rawUrl)}" target="_blank" rel="noopener">${uiIcon('external')}<span>Open full page</span></a>
 <div class="menu-sep" role="separator"></div>
+${exportItems(`/api/artifacts/${encodeURIComponent(id)}/zip?version=${current}`)}<div class="menu-sep" role="separator"></div>
 <button class="menu-item menu-danger" id="act-delete" type="button" role="menuitem">${uiIcon('trash')}<span>Delete…</span></button>
 </div>
 </div>
@@ -448,6 +463,11 @@ ${tile}
 <h1 class="vbar-h1"><span class="title-text" title="${esc(title)}">${esc(title)}</span></h1>
 </div>
 <div class="vbar-actions">
+<div class="pop-wrap">
+<button class="btn btn-ghost btn-sm lv-export" id="export-btn" type="button" aria-haspopup="menu" aria-controls="export-menu" aria-label="Export" title="Export">${uiIcon('download')}<span class="btn-text">Export</span></button>
+<div class="popover menu" id="export-menu" role="menu" aria-label="Export" hidden>
+${exportItems(null, { head: false })}</div>
+</div>
 <a class="btn btn-ghost btn-sm lv-open" href="${esc(rawUrl)}" target="_blank" rel="noopener" aria-label="Open full page" title="Open full page">${uiIcon('external')}<span class="btn-text">Open full page</span></a>
 <span class="powered" title="Published with ${PRODUCT}">${MARK}<span class="powered-text">${PRODUCT}</span></span>
 </div>
@@ -539,6 +559,6 @@ ${iconTemplate()}
     head,
     body,
     favicon: faviconUri({ ...a, title }),
-    scripts: [...SCRIPTS_BASE, 'viewer.js'],
+    scripts: [...SCRIPTS_BASE, 'viewer.js', 'markdown.js', 'export.js'],
   });
 }

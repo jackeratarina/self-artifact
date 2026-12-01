@@ -88,6 +88,18 @@ export function localPathProblem(p) {
   return null;
 }
 
+/**
+ * File name of a version's zip: "<slug>-v<N>.zip", the slug made from the title the way the
+ * server names the download (src/server/zip.js slugify): accents stripped, "đ" → "d", lowercase,
+ * every other run of characters one "-", at most 60 characters, "artifact" when nothing is left.
+ */
+export function zipFileName(title, version) {
+  const slug = String(title ?? '').normalize('NFD').replace(/\p{M}/gu, '').replace(/[đĐ]/g, 'd')
+    .toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
+    .slice(0, 60).replace(/-+$/, '');
+  return `${slug || 'artifact'}-v${version}.zip`;
+}
+
 /** True when a content type is textual (safe to print / decode as UTF-8). */
 export function isTextType(type) {
   const t = String(type || '').toLowerCase().split(';')[0].trim();

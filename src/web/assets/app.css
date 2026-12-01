@@ -850,8 +850,8 @@ html.viewer-root, .viewer { height: 100%; }
   .hide-narrow { display: none !important; }
   .only-narrow { display: flex !important; }
   .version-of, .btn-text-wide { display: none; }
-  .lv-open .btn-text { display: none; }
-  .lv-open { width: 32px; padding: 0; }
+  .lv-open .btn-text, .lv-export .btn-text { display: none; }
+  .lv-open, .lv-export { width: 32px; padding: 0; }
   .powered-text { display: none; }
   .popover { position: fixed; top: 52px; right: var(--s4); left: var(--s4); width: auto; max-width: none; }
   .vnotice { padding: 6px var(--s4); }

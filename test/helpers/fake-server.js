@@ -3,8 +3,25 @@
 
 import http from 'node:http';
 import crypto from 'node:crypto';
+import { Writable } from 'node:stream';
+import { planZip, writeZip, slugify } from '../../src/server/zip.js';
 
 export const FAKE_TOKEN = 'fake-admin-token-Q7xK2mP9vL4nR8tW';
+
+/** A zip download; sent chunked without Content-Length, the way the real server streams it. */
+class ZipBody {
+  constructor(bytes) {
+    this.bytes = bytes;
+  }
+}
+
+async function zipVersion(a, v) {
+  const chunks = [];
+  const out = new Writable({ write(chunk, _encoding, callback) { chunks.push(chunk); callback(); } });
+  const files = v.files.map((f) => ({ path: f.path, size: f.size, type: f.type, read: async () => a.blobs.get(f.sha256) }));
+  await writeZip(out, planZip(files, { folder: `${slugify(a.title)}-v${v.version}`, date: new Date(v.createdAt) }));
+  return Buffer.concat(chunks);
+}
 
 const EXT_TYPES = {
   html: 'text/html', htm: 'text/html', css: 'text/css', js: 'text/javascript', mjs: 'text/javascript',
@@ -73,6 +90,7 @@ function readBody(req) {
 export async function startFakeServer({ token = FAKE_TOKEN, publicUrl } = {}) {
   const artifacts = new Map();
   const requests = [];
+  const zips = []; // every zip archive served, in order
   let clock = Date.parse('2026-11-19T03:00:00.000Z');
   const tick = () => new Date((clock += 1000)).toISOString();
   let base;
@@ -311,6 +329,19 @@ export async function startFakeServer({ token = FAKE_TOKEN, publicUrl } = {}) {
       if (!f) throw new HttpError(404, 'not_found', 'file not found');
       return [200, a.blobs.get(f.sha256), 'application/octet-stream'];
     }
+    if (rest === 'zip') {
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'bad_request', 'method not allowed');
+      if (query.version !== undefined && !/^[1-9]\d{0,8}$/.test(query.version)) {
+        throw new HttpError(400, 'bad_request', 'version must be a positive integer');
+      }
+      const version = query.version !== undefined ? Number(query.version) : a.latest;
+      const v = a.versions.find((x) => x.version === version);
+      if (!v) throw new HttpError(404, 'not_found', 'version not found');
+      const bytes = await zipVersion(a, v);
+      zips.push(bytes);
+      const name = `${slugify(a.title)}-v${v.version}.zip`;
+      return [200, new ZipBody(bytes), 'application/zip', { 'content-disposition': `attachment; filename="${name}"` }];
+    }
     if (rest === 'db' || rest.startsWith('db/')) {
       const segments = rest.split('/').slice(1).filter((s) => s !== '').map(decodeURIComponent);
       return dbRoute(a, method, segments, query, body);
@@ -318,7 +349,7 @@ export async function startFakeServer({ token = FAKE_TOKEN, publicUrl } = {}) {
     throw new HttpError(404, 'not_found', 'not found');
   }
 
-  const control = { delayMs: 0, override: null, detail: null };
+  const control = { delayMs: 0, override: null, detail: null, zipCutoff: null };
   const server = http.createServer(async (req, res) => {
     const u = new URL(req.url, 'http://fake.invalid');
     const raw = await readBody(req);
@@ -337,7 +368,7 @@ export async function startFakeServer({ token = FAKE_TOKEN, publicUrl } = {}) {
     try {
       const forced = control.override?.(req.method, u.pathname);
       if (forced) [status, payload, type, headers = {}] = forced;
-      else [status, payload, type] = await route(req, u, raw);
+      else [status, payload, type, headers = {}] = await route(req, u, raw);
     } catch (err) {
       if (err instanceof HttpError) {
         status = err.status;
@@ -350,6 +381,16 @@ export async function startFakeServer({ token = FAKE_TOKEN, publicUrl } = {}) {
     if (status === 204) {
       res.writeHead(204);
       res.end();
+    } else if (payload instanceof ZipBody) {
+      res.writeHead(status, { 'content-type': type, ...headers });
+      if (control.zipCutoff !== null) {
+        res.write(payload.bytes.subarray(0, control.zipCutoff));
+        setTimeout(() => res.destroy(), 20); // the connection drops halfway through
+      } else {
+        const half = payload.bytes.length >> 1;
+        res.write(payload.bytes.subarray(0, half));
+        res.end(payload.bytes.subarray(half));
+      }
     } else if (Buffer.isBuffer(payload)) {
       res.writeHead(status, {
         'content-type': type || 'application/octet-stream', 'content-disposition': 'attachment',
@@ -384,6 +425,10 @@ export async function startFakeServer({ token = FAKE_TOKEN, publicUrl } = {}) {
     setOverride(fn) { control.override = fn; },
     /** Rewrite every ArtifactDetail before it is sent (e.g. a crafted `url`); null = off. */
     setDetailHook(fn) { control.detail = fn; },
+    /** Send only the first `bytes` of zip downloads, then drop the connection; null = off. */
+    setZipCutoff(bytes) { control.zipCutoff = bytes; },
+    /** The last zip archive served (also when it was cut off). */
+    get lastZip() { return zips.at(-1); },
     /** Store a db doc directly, e.g. as if a page viewer had written it. */
     putDoc(id, collection, docId, data, updatedBy = 'viewer') {
       const db = artifacts.get(id).db;

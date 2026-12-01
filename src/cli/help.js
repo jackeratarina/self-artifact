@@ -30,6 +30,10 @@ Manage
                                          print a file (default: the entry) to stdout,
                                          or download all files of the version into DIR
                                          (--force: replace files that already exist)
+  export <id|url> [--version N] [--out FILE|-] [--force]
+                                         save all files of the version as one zip,
+                                         ./<slug>-v<N>.zip (--out -: to stdout;
+                                         --force: replace an existing file)
   share <id|url> [--private] [--passcode CODE | --no-passcode]
                                          anyone with the link can view (--private: owner
                                          only); with a passcode, link viewers must enter it
@@ -154,6 +158,25 @@ refused, and DIR must not be a hidden, system or config directory.
   --path P      published path of the file (default: the entry)
   --out DIR     directory to download into (created if needed)
   --force       replace files that already exist in DIR (default: refuse, write nothing)
+`,
+  export: `Usage: self-artifact export <id|url> [--version N] [--out FILE|-] [--force]
+
+Download all files of a version as one zip archive and print "Saved <file> (<size>) · v<N>".
+The file is named after the title and the version, e.g. "Đề xuất và kế hoạch Q4" v3 →
+de-xuat-va-ke-hoach-q4-v3.zip, and the files inside sit under the folder de-xuat-va-ke-hoach-q4-v3/.
+The archive goes to a temp file that is renamed only once it is complete, so a failed
+download leaves nothing behind. It is never written into a hidden, system or config
+directory.
+
+  --version N   version to export (default: latest)
+  --out FILE    save as FILE instead of ./<slug>-v<N>.zip (an existing directory, or a path
+                ending in "/", gets the default name inside it)
+  --out -       write the archive to stdout (refused when stdout is a terminal)
+  --force       replace the file if it already exists (default: refuse)
+
+Examples
+  self-artifact export k3m9x0q2w8e7r6t5y4u3i2o1
+  self-artifact export k3m9x0q2w8e7r6t5y4u3i2o1 --version 2 --out ~/Downloads/
 `,
   share: `Usage: self-artifact share <id|url> [--private] [--passcode CODE | --no-passcode]
 
